@@ -4,6 +4,19 @@ import Foundation
 /// another utility. All offsets are checked against the PE section and file.
 public enum WindowsExecutableIcon {
     public static func data(at executable: URL) -> Data? {
+        WindowsExecutableResources.read(.icon, at: executable)
+    }
+
+    static func data(in bytes: Data) -> Data? {
+        WindowsExecutableResources.read(.icon, in: bytes)
+    }
+}
+
+/// Read only the bounded resource region; the source can be on a removable volume.
+enum WindowsExecutableResources {
+    enum Kind { case icon, i386Version }
+
+    static func read(_ kind: Kind, at executable: URL) -> Data? {
         // Owned buffers stay valid if an update replaces/truncates the EXE or
         // an external volume disconnects. Never map a live installation file.
         guard let file = try? FileHandle(forReadingFrom: executable) else { return nil }
@@ -46,13 +59,13 @@ public enum WindowsExecutableIcon {
                 }
                 put(section + 12, address); put(section + 16, size); put(section + 20, end)
                 compact.append(resources)
-                return data(in: compact)
+                return Self.read(kind, in: compact)
             } catch { return nil }
         }
         return nil
     }
 
-    static func data(in bytes: Data) -> Data? {
+    static func read(_ kind: Kind, in bytes: Data) -> Data? {
         struct Section { let address: Int; let size: Int; let offset: Int }
         func fits(_ offset: Int, _ count: Int, in limit: Int) -> Bool {
             offset >= 0 && count >= 0 && offset <= limit && count <= limit - offset
@@ -119,6 +132,13 @@ public enum WindowsExecutableIcon {
                   let address = u32(root + leaf.offset), let size = u32(root + leaf.offset + 4),
                   (1...(4 << 20)).contains(size), let offset = fileOffset(address, size: size) else { return nil }
             return bytes.subdata(in: (bytes.startIndex + offset)..<(bytes.startIndex + offset + size))
+        }
+        if kind == .i386Version {
+            // IMAGE_FILE_MACHINE_I386, PE32, executable (and not a DLL).
+            guard u16(pe + 4) == 0x14c, u16(optional) == 0x10b,
+                  let flags = u16(pe + 22), flags & 0x2002 == 0x0002,
+                  let version = resources(16)?.first(where: { $0.id == 1 }) else { return nil }
+            return contents(version)
         }
         guard let groups = resources(14), let groupEntry = groups.first,
               let group = contents(groupEntry), group.count >= 6 else { return nil }

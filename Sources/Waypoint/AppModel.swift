@@ -12,11 +12,17 @@ private struct LibraryScan: Sendable {
     var otherDriveGames: [String: Game?]
     var processes: [(pid: pid_t, path: String)]
 
+    var wrathProcesses: [String: [pid_t]] = [:]
+
     init(_ library: GameLibrary) {
         var otherDrives = GameLibrary.OtherDrives()
         games = library.games(otherDrives: &otherDrives)
         otherDriveGames = otherDrives.read
         processes = RunningProcesses.executables()
+        for game in games where game.install.isWrathClient && game.isInstalled {
+            let path = game.install.installPath
+            wrathProcesses[path] = WrathRuntime.running(in: URL(fileURLWithPath: path), processes: processes)
+        }
     }
 }
 
@@ -103,6 +109,8 @@ final class AppModel {
     }
     private var heroesPlatform = UserDefaults.standard.string(forKey: "heroesPlatform").flatMap(InstallPlatform.init(rawValue:)) ?? .windows
     @ObservationIgnored private var windowsSessions: [String: WindowsGameSession] = [:]
+    @ObservationIgnored private var wrathProcesses: [String: [pid_t]] = [:]
+    private var editingWrathServer = false
     @ObservationIgnored private var windowsObservers: [Int32: any DispatchSourceProcess] = [:]
     /// Game uid -> phase, so each row shows its own progress.
     private(set) var phases: [String: Phase] = [:]
@@ -193,7 +201,7 @@ final class AppModel {
     /// File ▸ Locate Installed Games: lists games already on disk (on
     /// another drive, say) without moving or downloading anything, and
     /// remembers where they are. Asks in sheets on `window`.
-    func locateInstalledGames(in window: NSWindow) async {
+    func locateInstalledGames(in window: NSWindow, wrathOnly: Bool = false) async {
         guard !isLocatingGames else { return }
         isLocatingGames = true
         defer { isLocatingGames = false }
@@ -203,9 +211,24 @@ final class AppModel {
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
         panel.prompt = "Locate"
-        panel.message = "Choose a game’s folder, or a folder of games. Nothing is moved or downloaded."
+        panel.message = wrathOnly
+            ? "Choose the Wrath of the Lich King 3.3.5a folder containing Wow.exe and Data."
+            : "Choose a game’s folder, or a folder of games. Nothing is moved or downloaded."
         guard await panel.beginSheetModal(for: window) == .OK, let selection = panel.url else { return }
-        var found = await Task.detached(priority: .userInitiated) { LocatedGames.locate(at: selection) }.value
+        await addLocatedGames(at: selection, in: window, wrathOnly: wrathOnly)
+    }
+
+    func addLocatedGames(at selection: URL, in window: NSWindow, wrathOnly: Bool) async {
+        var found: [LocatedGames.Location]
+        do {
+            found = try await Task.detached(priority: .userInitiated) {
+                if wrathOnly { return [try WrathClient.locate(at: selection)] }
+                return LocatedGames.locate(at: selection)
+            }.value
+        } catch {
+            showAlert("Couldn’t locate Wrath 3.3.5a", errorMessage(error), in: window)
+            return
+        }
         guard !found.isEmpty else {
             showAlert("No installed games found", "Choose the game’s folder (for World of Warcraft, the one with the Data folder), or a folder of games.", in: window)
             return
@@ -499,6 +522,7 @@ final class AppModel {
             locatedStore.update(with: located.locations)
         }
         if scans == scansShown {
+            if running == runningShown && revision == locationsRevision { wrathProcesses = scan.wrathProcesses }
             // What the main thread knows of other drives from now on. A scan
             // that isn't shown may predate an install or uninstall since;
             // one that skipped other drives asked for another meanwhile.
@@ -1491,7 +1515,7 @@ final class AppModel {
     func canUninstall(_ game: Game) -> Bool {
         let folder = Self.folderKey(game.install.installPath)
         let neighbours = discoveredGames.filter { Self.folderKey($0.install.installPath) == folder }
-        return game.isInstalled && !isBusy(game) && !isRunning(game) && !cleaningFolders.contains(folder) &&
+        return !game.install.isWrathClient && game.isInstalled && !isBusy(game) && !isRunning(game) && !cleaningFolders.contains(folder) &&
             !neighbours.contains { isRunning($0) || isBusy(uid: $0.id) } &&
             !downloads.keys.contains { $0 != game.id && jobFolders[$0] == folder }
     }
@@ -1625,19 +1649,24 @@ final class AppModel {
 
     /// Also while another game is uninstalled from its folder.
     func isBusy(_ game: Game) -> Bool {
-        isBusy(uid: game.id) || uninstallingFolders.contains(Self.folderKey(game.install.installPath))
+        (game.install.isWrathClient && editingWrathServer) || isBusy(uid: game.id) || uninstallingFolders.contains(Self.folderKey(game.install.installPath))
     }
 
     /// Only one sign-in at a time: the login window and the hidden web view
     /// each serve a single request.
     var isSigningIn: Bool {
-        isAddingAccount || isManagingSavedLogin || phases.values.contains {
-            switch $0 { case .signingIn, .preparingWindows: true; default: false }
+        isAddingAccount || isManagingSavedLogin || phases.contains { id, phase in
+            switch phase {
+            case .signingIn: true
+            case .preparingWindows: id != InstallPlatform.windows.installKey(uid: WrathClient.productCode)
+            default: false
+            }
         }
     }
 
     func canPlay(_ game: Game) -> Bool {
-        !isPreparingToQuit && game.isSupported && !isRunning(game) && !isBusy(game) && !isSigningIn &&
+        !isPreparingToQuit && game.isSupported && !isRunning(game) && !isBusy(game) &&
+            (game.install.isWrathClient || !isSigningIn) &&
             // WoW editions share one launch preference slot. Other games
             // can start while a WoW client consumes its handoff.
             !(isNativeWoW(game) && (isFindingWoWAccounts || games.contains { isNativeWoW($0) && phases[$0.id] == .launching }))
@@ -1648,6 +1677,10 @@ final class AppModel {
     /// active one stays active.
     func play(_ game: Game, forceSignIn: Bool = false, as accountID: String? = nil) async {
         guard canPlay(game) else { return }
+        if game.install.isWrathClient {
+            await playWrath(game)
+            return
+        }
         guard acceptGraphicsLicense(for: WindowsTitle.forInstall(game.install)) else { return }
         let account: Account?
         if let accountID {
@@ -1779,6 +1812,74 @@ final class AppModel {
         } catch {
             Log.error(.launch, "failed", nil, ["uid": game.id, "error": error])
             phases[game.id] = .failed(errorMessage(error))
+        }
+    }
+
+    private func playWrath(_ game: Game) async {
+        let path = game.install.installPath
+        phases[game.id] = .preparingWindows(nil)
+        do {
+            let directory = URL(fileURLWithPath: path, isDirectory: true)
+            let pid = try await WrathRuntime.launch(in: directory) { [weak self] progress in
+                Task { @MainActor in
+                    guard let self, case .preparingWindows = self.phases[game.id] else { return }
+                    self.phases[game.id] = .preparingWindows(progress.completedFiles == progress.totalFiles ? nil : progress)
+                }
+            }
+            wrathProcesses[path] = [pid]
+            observeWindowsExit(pid: pid, game: game)
+            UserDefaults.standard.set(game.id, forKey: Self.lastPlayedKey)
+            phases[game.id] = .idle
+            refreshRunning()
+            Log.notice(.launch, "spawned", nil, ["game": game.displayName, "pid": pid, "backend": "mtld3d"])
+        } catch {
+            phases[game.id] = .failed(errorMessage(error))
+        }
+    }
+
+    func editWrathServer(for game: Game, in window: NSWindow) async {
+        guard game.install.isWrathClient, game.isInstalled, !isBusy(game), !isRunning(game) else { return }
+        editingWrathServer = true
+        defer { editingWrathServer = false }
+        let directory = URL(fileURLWithPath: game.install.installPath)
+        do {
+            let settings = try await Task.detached { try WrathServerSettings.load(from: directory) }.value
+            let alert = NSAlert()
+            alert.messageText = "Wrath Server Settings"
+            alert.informativeText = "Enter the realm address provided by your server. Include the port if required."
+            let address = NSTextField(string: settings.address)
+            address.frame.size = NSSize(width: 320, height: 24)
+            address.placeholderString = "login.example.org"
+            address.setAccessibilityLabel("Realm address")
+            alert.accessoryView = address
+            alert.addButton(withTitle: "Save")
+            alert.addButton(withTitle: "Cancel")
+            alert.window.initialFirstResponder = address
+            while await alert.beginSheetModal(for: window) == .alertFirstButtonReturn {
+                let value = address.stringValue
+                guard !isRunning(game), games.contains(where: { $0.install == game.install && $0.isInstalled }) else {
+                    showAlert("Couldn’t save realm address", "Check that the drive is connected and the game is closed.", in: window)
+                    return
+                }
+                do {
+                    let saved = try await Task.detached {
+                        guard WrathRuntime.running(in: directory).isEmpty else { return false }
+                        try settings.save(address: value)
+                        return true
+                    }.value
+                    if !saved {
+                        showAlert("Couldn’t save realm address", "Quit Wrath before editing its realm address.", in: window)
+                    }
+                    return
+                } catch WrathServerSettings.SettingsError.invalidAddress {
+                    alert.informativeText = errorMessage(WrathServerSettings.SettingsError.invalidAddress)
+                } catch {
+                    showAlert("Couldn’t save realm address", errorMessage(error), in: window)
+                    return
+                }
+            }
+        } catch {
+            showAlert("Couldn’t open server settings", errorMessage(error), in: window)
         }
     }
 
@@ -2314,10 +2415,16 @@ final class AppModel {
             hearthstoneSignInFailure = nil
         }
         let windowsGames = discoveredGames.filter {
-            $0.install.platform == .windows && WindowsTitle.forInstall($0.install)?.isEnabled == true
+            $0.install.platform == .windows && ($0.install.isWrathClient || WindowsTitle.forInstall($0.install)?.isEnabled == true)
         }
         var windowsProcesses: [String: [Int32]] = [:]
         for game in windowsGames {
+            if game.install.isWrathClient {
+                windowsProcesses[game.id] = wrathProcesses[game.install.installPath]?.filter { pid in
+                    processes.contains { $0.pid == pid }
+                }
+                continue
+            }
             guard let title = WindowsTitle.forInstall(game.install) else { continue }
             windowsProcesses[game.id] = WineProcesses.gameAndLaunchers(
                 in: URL(fileURLWithPath: game.install.installPath), title: title, processes: processes)
@@ -2340,7 +2447,9 @@ final class AppModel {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.windowsObservers.removeValue(forKey: pid)?.cancel()
-                if let session = self.windowsSessions[game.id] {
+                if game.install.isWrathClient {
+                    self.wrathProcesses[game.install.installPath]?.removeAll { $0 == pid }
+                } else if let session = self.windowsSessions[game.id] {
                     Task {
                         let survivors = await session.gameExited()
                         if survivors.isEmpty {

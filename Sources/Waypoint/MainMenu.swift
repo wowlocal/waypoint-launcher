@@ -32,6 +32,7 @@ enum MainMenu {
         file.addItem(withTitle: "Update All Games", action: #selector(AppDelegate.updateAllGames(_:)), keyEquivalent: "")
         file.addItem(.separator())
         file.addItem(withTitle: "Locate Installed Games…", action: #selector(AppDelegate.locateInstalledGames(_:)), keyEquivalent: "o")
+        file.addItem(withTitle: "Locate Wrath 3.3.5a…", action: #selector(AppDelegate.locateWrath(_:)), keyEquivalent: "")
         file.addItem(withTitle: "Rescan Games", action: #selector(AppDelegate.rescan(_:)), keyEquivalent: "r")
         file.addItem(.separator())
         file.addItem(withTitle: "Close", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")

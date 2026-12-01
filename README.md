@@ -169,6 +169,10 @@ Updates are signed with an EdDSA key kept in the keychain under the account `way
 2. Choose the folder, language and region. The install sheet shows the download size and any data already available to reuse. Use **Change…** to install anywhere, an external drive included; to move a game later, move its folder in Finder and choose **File → Locate Installed Games…**.
 3. Press **Play**. Sign in through Battle.net's web page when asked. Each game asks once per account; later launches reuse its saved sign-in.
 
+**Wrath of the Lich King 3.3.5a for Windows.** Choose **File → Locate Wrath 3.3.5a…** and select the folder containing `Wow.exe` and `Data`. Waypoint recognizes the original 32-bit client (build 12340). On an Apple Silicon Mac with macOS 26.4 or later, the first **Play** downloads Mach9 (about 132 MB) and prepares a dedicated Wine prefix. Later launches reuse it. The D3D9-to-Metal profile uses native render scale, disables HDR and leaves the runtime frame rate uncapped. Sign in to your server inside the game.
+
+To switch servers, close Wrath and choose **… → Server Settings…** on its library row. Enter the login hostname or IPv4 address supplied by the server operator, including the port if required (for example, `login.example.org:3724`). Choose **Save** to change the active client's realm address. You can skip this step if your copy already points to the right server.
+
 The window subtitle shows the active account. Use the person button to switch accounts, **Add Account…**, **Sign In Again…** or **Sign Out**. **Play As** in a game's **…** menu launches it once as another account. If a game rejects its sign-in, close it and use **Sign In Again and Play**.
 
 <details>

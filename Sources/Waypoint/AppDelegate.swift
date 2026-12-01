@@ -159,6 +159,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         Task { await model.locateInstalledGames(in: window) }
     }
 
+    @objc func locateWrath(_ sender: Any?) {
+        showLibrary(nil)
+        guard let window = libraryWindow else { return }
+        Task { await model.locateInstalledGames(in: window, wrathOnly: true) }
+    }
+
     @objc func rescan(_ sender: Any?) {
         model.reload()
     }
@@ -226,7 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(checkForUpdates(_:)): true
         case #selector(updateAllGames(_:)): model.canUpdateAllGames
         case #selector(addAccount(_:)), #selector(signInAgain(_:)), #selector(signOut(_:)): !model.isSigningIn
-        case #selector(locateInstalledGames(_:)): !model.isLocatingGames
+        case #selector(locateInstalledGames(_:)), #selector(locateWrath(_:)): !model.isLocatingGames
         default: true
         }
     }

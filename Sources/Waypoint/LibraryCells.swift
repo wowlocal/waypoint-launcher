@@ -222,7 +222,11 @@ final class GameCell: NSView {
                 detail.textColor = .systemOrange
             } else {
                 detail.stringValue = Self.summary(of: game, wowAccount: state.wowAccount)
-                detailTooltip = WindowsTitle.forInstall(game.install)?.backendDescription
+                if game.install.isWrathClient {
+                    detailTooltip = game.isSupported ? "Runs with Mach9 and Metal." : "Requires Apple Silicon and macOS 26.4 or later."
+                } else {
+                    detailTooltip = WindowsTitle.forInstall(game.install)?.backendDescription
+                }
             }
         }
 
@@ -415,7 +419,13 @@ final class GameCell: NSView {
             menu.addItem(automatic)
             return menu
         }
-        if game.isSupported, !state.isRunning {
+        if game.install.isWrathClient && game.isInstalled {
+            menu.addItem(ActionItem("Server Settings…", enabled: !state.isRunning && !model.isBusy(game)) { [weak self] in
+                guard let window = self?.window else { return }
+                Task { await model.editWrathServer(for: game, in: window) }
+            })
+        }
+        if !game.install.isWrathClient, game.isSupported, !state.isRunning {
             if model.availableUpdate(for: game) != nil {
                 menu.addItem(ActionItem("Play Without Updating") { Task { await model.play(game) } })
             }
@@ -497,7 +507,7 @@ final class GameCell: NSView {
             }
         }
         // Unsupported games too: removing one is the one thing left to do with it.
-        if game.isInstalled, !state.isRunning {
+        if !game.install.isWrathClient, game.isInstalled, !state.isRunning {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let uninstall = ActionItem("Uninstall…", enabled: model.canUninstall(game)) { [weak self] in
                 guard let window = self?.window else { return }
@@ -545,7 +555,9 @@ final class GameCell: NSView {
     /// tooltip.
     private static func summary(of game: Game, wowAccount: String?) -> String {
         var parts: [String] = []
-        if let version = game.install.version {
+        if game.install.isWrathClient {
+            parts.append("3.3.5a")
+        } else if let version = game.install.version {
             parts.append(version.split(separator: ".").prefix(3).joined(separator: "."))
         }
         if let region = game.install.region { parts.append(region.uppercased()) }

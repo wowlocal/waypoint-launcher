@@ -287,7 +287,7 @@ public enum LocatedGames {
                 let rebased = location.installs.filter { known in !found.contains { $0.key == known.key } }.map { known in
                     var known = known; known.installPath = url.standardizedFileURL.path; return known
                 }
-                found += rebased.filter { GameCatalog.game(for: $0, fileManager: fm).isInstalled }
+                found += rebased.filter { !$0.isWrathClient && GameCatalog.game(for: $0, fileManager: fm).isInstalled }
                 location.installs = found
                 if resolved == nil || stale || location.volumeUUID == nil || url.standardizedFileURL.path != location.path {
                     location.refreshIdentity(at: url)
@@ -319,7 +319,7 @@ public enum LocatedGames {
     public static func unremembered(_ installs: [ProductInstall], known: [Location],
                                     chosen: InstallLocations, fileManager fm: FileManager = .default) -> [Location] {
         var found: [Location] = []
-        for install in installs where chosen.isChosen(installPath: install.installPath) {
+        for install in installs where !install.isWrathClient && chosen.isChosen(installPath: install.installPath) {
             let url = URL(fileURLWithPath: install.installPath, isDirectory: true).standardizedFileURL
             guard !(known + found).contains(where: { $0.contains(url.path) }),
                   InstallVolume.missingDrive(for: url.path, fileManager: fm) == nil,
@@ -392,11 +392,13 @@ public enum LocatedGames {
                 } else { found.append(install) }
             }
         }
-        return found.filter { install in
+        var supported = found.filter { install in
             guard let product = InstallableProduct.forProduct(install.productCode),
                   product.supportedPlatforms.contains(install.platform),
                   (try? install.platform.validate(install: install, fileManager: fm)) != nil else { return false }
             return GameCatalog.game(for: install, fileManager: fm).isInstalled
         }
+        if let wrath = try? WrathClient.install(in: root) { supported.append(wrath) }
+        return supported
     }
 }

@@ -41,8 +41,8 @@ public enum WineProcesses {
         matching(in: nil, runtime: runtimeCache, names: ["heroesofthestorm_x64.exe", "heroesswitcher_x64.exe"])
     }
 
-    private static func matching(in directory: URL?, runtime: URL?, names: Set<String>,
-                                 processes: [(pid: pid_t, path: String)]? = nil) -> [Int32] {
+    static func matching(in directory: URL?, runtime: URL?, names: Set<String>,
+                         processes: [(pid: pid_t, path: String)]? = nil) -> [Int32] {
         let root = directory?.resolvingSymlinksInPath().standardizedFileURL.path
         let runtimePath = runtime.map { $0.resolvingSymlinksInPath().standardizedFileURL.path + "/" }
         return (processes ?? RunningProcesses.executables()).compactMap { process in
