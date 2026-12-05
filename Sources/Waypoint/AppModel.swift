@@ -1223,7 +1223,10 @@ final class AppModel {
                     automaticUpdates.skippedBuilds[request.key] = build
                     automaticUpdates.save()
                 }
-            } else { NSAlert(error: error).runModal() }
+            } else if isUpdatingAll {
+                // Update All can reach this game hours after it was chosen.
+                NSAlert(error: error).runModal()
+            } else { NSAlert(error: error).runModalInFront() }
         }
     }
 
@@ -1428,7 +1431,7 @@ final class AppModel {
             if let window, window.isVisible { alert.beginSheetModal(for: window, completionHandler: nil) } else { alert.runModal() }
             return
         }
-        discardDownload(uid: uid)
+        discardDownload(uid: uid, inFront: false)
         reload()
         Log.notice(.cdn, "cancelled", deletes ? "deleted downloaded data" : "moved downloaded data to the Trash", ["uid": uid])
     }
@@ -1457,10 +1460,16 @@ final class AppModel {
         await runDownload(uid: uid)
     }
 
+    /// `inFront: false` after slow work (moving to the Trash, uninstalling),
+    /// when the user may have moved on to another app.
     @discardableResult
-    private func discardDownload(uid: String) -> Bool {
+    private func discardDownload(uid: String, inFront: Bool = true) -> Bool {
         do { try downloadQueue.remove(key: uid); return true }
-        catch { NSAlert(error: error).runModal(); return false }
+        catch {
+            let alert = NSAlert(error: error)
+            if inFront { alert.runModalInFront() } else { alert.runModal() }
+            return false
+        }
     }
 
     var hasActiveDownloads: Bool { downloadQueue.hasActiveJobs }
@@ -1478,7 +1487,7 @@ final class AppModel {
         } catch {
             isPreparingToQuit = false
             scheduleAutomaticUpdates()
-            NSAlert(error: error).runModal()
+            NSAlert(error: error).runModalInFront()
             return false
         }
     }
@@ -1551,14 +1560,14 @@ final class AppModel {
                 // back failed), or its row shows a failed download's message.
                 phases.removeValue(forKey: game.id)
                 if gone {
-                    discardDownload(uid: game.id)
+                    discardDownload(uid: game.id, inFront: false)
                     forgetAutomaticUpdates(for: game.id)
                 }
                 NSAlert(error: error).runModal()
             }
             return
         }
-        discardDownload(uid: game.id)
+        discardDownload(uid: game.id, inFront: false)
         uninstallingFolders.remove(folder)
         var cleanupError: Error?
         if plan.sharesStorage && CASCStorageCleaner.reclaimsSpace {
@@ -1951,7 +1960,7 @@ final class AppModel {
             autoLoginStates[account.id] = AutoLoginState()
             Log.notice(.auth, "saved_login_updated")
         } catch {
-            NSAlert(error: error).runModal()
+            NSAlert(error: error).runModalInFront()
         }
     }
 
@@ -1962,7 +1971,7 @@ final class AppModel {
             autoLoginStates.removeValue(forKey: account.id)
             Log.notice(.auth, "saved_login_removed")
         } catch {
-            NSAlert(error: error).runModal()
+            NSAlert(error: error).runModalInFront()
         }
     }
 
@@ -2032,7 +2041,7 @@ final class AppModel {
         // If deletion fails, keep the account and report it rather than
         // silently leaving a password behind after Sign Out.
         do { try credentialVault.remove(account: account.id) } catch {
-            NSAlert(error: error).runModal()
+            NSAlert(error: error).runModalInFront()
             return
         }
         autoLoginStates.removeValue(forKey: account.id)
@@ -2289,14 +2298,15 @@ final class AppModel {
     }
 
     private func presentWrongAccountAlert(_ alert: NSAlert, asSheet: Bool, game: Game) {
-        if asSheet {
+        if asSheet, NSApp.isActive {
             if let window = NSApp.mainWindow {
                 alert.beginSheetModal(for: window)
             } else {
                 phases[game.id] = .failed(alert.informativeText)
             }
         } else {
-            alert.runModal()
+            // Also a Play from the Dock or menu bar: no window in front.
+            alert.runModalInFront()
         }
     }
 
@@ -2436,7 +2446,7 @@ final class AppModel {
             let alert = NSAlert()
             alert.messageText = "Graphics component unavailable"
             alert.informativeText = "The graphics license could not be verified. Reinstall or update Waypoint before trying again."
-            alert.runModal()
+            alert.runModalInFront()
             return false
         }
         let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
@@ -2457,7 +2467,7 @@ final class AppModel {
         alert.accessoryView = scroll
         alert.addButton(withTitle: "Agree and Continue")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModal() == .alertFirstButtonReturn else { return false }
+        guard alert.runModalInFront() == .alertFirstButtonReturn else { return false }
         UserDefaults.standard.set(hash, forKey: key)
         return true
     }

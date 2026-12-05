@@ -80,6 +80,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
+    /// Right-clicking the Dock icon: each game's next command, the same lines
+    /// as the menu bar item, above the Dock's own items. Nothing else: the
+    /// window is a click on the icon, and Settings and Quit are in the menus.
+    /// With no games, the Dock's menu alone.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        GameMenuItems.add(to: menu, model: model)
+        return menu.items.isEmpty ? nil : menu
+    }
+
     // MARK: Library window
 
     @objc func showLibrary(_ sender: Any?) {
@@ -239,4 +250,15 @@ extension NSApplication {
     /// would open behind. The deprecated form is still honored; checked on
     /// macOS 27.
     func bringToFront() { activate(ignoringOtherApps: true) }
+}
+
+extension NSAlert {
+    /// An app-modal alert with Waypoint brought forward first. Commands from
+    /// the Dock menu and the menu bar item run while another app is active:
+    /// a plain `runModal()` would open the alert behind it.
+    @discardableResult
+    func runModalInFront() -> NSApplication.ModalResponse {
+        NSApp.bringToFront()
+        return runModal()
+    }
 }

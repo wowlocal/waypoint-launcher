@@ -60,29 +60,7 @@ final class MenuBarItem: NSObject, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "Open Waypoint", action: #selector(AppDelegate.showLibrary(_:)), keyEquivalent: ""))
         menu.addItem(NSMenuItem(title: "Settings…", action: #selector(AppDelegate.showSettings(_:)), keyEquivalent: ","))
         menu.addItem(.separator())
-        for game in model.games where game.isSupported {
-            if let item = downloadItem(uid: game.id, name: game.displayName, phase: model.phase(of: game)) {
-                menu.addItem(item)
-                addCancelDownload(to: menu, uid: game.id, name: game.displayName)
-            } else if let update = model.availableUpdate(for: game), GameUpdate.canUpdate(game.install) {
-                menu.addItem(ActionItem("Update \(game.displayName) to \(update.latest.name)",
-                                        enabled: model.canUpdate(game)) { [model] in
-                    Task { await model.update(game) }
-                })
-            } else {
-                let title = model.running.contains(game.id) ? "\(game.displayName) (running)" : "Play \(game.displayName)"
-                menu.addItem(ActionItem(title, enabled: model.canPlay(game)) { [model] in
-                    Task { await model.play(game) }
-                })
-            }
-        }
-        for product in model.installable {
-            let uid = model.installKey(for: product)
-            if let item = downloadItem(uid: uid, name: product.displayName, phase: model.phase(of: product)) {
-                menu.addItem(item)
-                addCancelDownload(to: menu, uid: uid, name: product.displayName)
-            }
-        }
+        GameMenuItems.add(to: menu, model: model)
         menu.addItem(.separator())
         menu.addItem(AccountMenu.submenuItem(model: model))
         menu.addItem(.separator())
@@ -99,33 +77,6 @@ final class MenuBarItem: NSObject, NSMenuDelegate {
         menu.addItem(NSMenuItem(title: "Quit Waypoint", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q"))
     }
 
-    private func addCancelDownload(to menu: NSMenu, uid: String, name: String) {
-        guard model.canCancelDownload(uid: uid) else { return }
-        menu.addItem(ActionItem("Cancel \(name) Download") { [model] in model.cancelDownload(uid: uid) })
-    }
-
-    private func downloadItem(uid: String, name: String, phase: AppModel.Phase) -> NSMenuItem? {
-        switch phase {
-        case .updating:
-            return ActionItem("Pause \(name)", enabled: model.canPauseDownload(uid: uid)) { [model] in
-                model.pauseDownload(uid: uid)
-            }
-        case .pausing:
-            return ActionItem("Pausing \(name)…", enabled: false) {}
-        case .failed where !model.canResumeDownload(uid: uid):
-            return nil
-        case .paused where model.isWaitingForSchedule(uid: uid):
-            // The row's Update Now, by the same name.
-            return ActionItem("Update \(name) Now", enabled: model.canResumeDownload(uid: uid)) { [model] in
-                Task { await model.updateNow(uid: uid) }
-            }
-        case .paused, .failed:
-            return ActionItem("Resume \(name)", enabled: model.canResumeDownload(uid: uid)) { [model] in
-                Task { await model.resumeDownload(uid: uid) }
-            }
-        default: return nil
-        }
-    }
 }
 
 /// A menu item that runs a closure.
