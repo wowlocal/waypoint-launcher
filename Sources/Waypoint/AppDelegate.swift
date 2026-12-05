@@ -80,15 +80,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         return true
     }
 
-    /// Right-clicking the Dock icon: each game's next command, the same lines
-    /// as the menu bar item, above the Dock's own items. Nothing else: the
-    /// window is a click on the icon, and Settings and Quit are in the menus.
-    /// With no games, the Dock's menu alone.
+    /// Right-clicking the Dock icon: the games, as the menu bar item lists
+    /// them, then updates, above the Dock's own items. The window is a click
+    /// on the icon, and Settings and Quit are in the menus.
     func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
         let menu = NSMenu()
         menu.autoenablesItems = false
         GameMenuItems.add(to: menu, model: model)
-        return menu.items.isEmpty ? nil : menu
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+        // As in the app menu: one or the other. No version: the Dock menu
+        // names commands, not builds.
+        let update = appUpdater.readyVersion == nil
+            ? NSMenuItem(title: "Check for Updates", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+            : NSMenuItem(title: "Restart to Update Waypoint", action: #selector(restartToUpdate(_:)), keyEquivalent: "")
+        update.target = self
+        menu.addItem(update)
+        return menu
     }
 
     // MARK: Library window
