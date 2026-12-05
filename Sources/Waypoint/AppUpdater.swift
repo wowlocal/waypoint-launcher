@@ -19,6 +19,11 @@ final class AppUpdater: NSObject {
     private(set) var isBusy = false
     /// A downloaded update waiting for Waypoint to restart.
     private(set) var readyVersion: String?
+    /// An update is on its way down: Sparkle's, or the release that
+    /// replaces this tip build. For the menus, which have no status line;
+    /// read as they open (it isn't observable: its sources are ignored).
+    var isDownloading: Bool { readyVersion == nil && (sparkleDownloading || returnTask != nil) }
+    @ObservationIgnored private var sparkleDownloading = false
     @ObservationIgnored var updateAvailable: ((String, String) -> Void)?
     @ObservationIgnored var noUpdateAvailable: (() -> Void)?
     @ObservationIgnored private var readyBuild: String?
@@ -148,7 +153,8 @@ final class AppUpdater: NSObject {
                     if asked { self?.show(errorMessage(error), clearAfter: 10) }
                 }
             }
-            self?.returnTask = nil
+            // A canceled task was already replaced: don't clear its successor.
+            if !Task.isCancelled { self?.returnTask = nil }
         }
     }
 
@@ -238,7 +244,18 @@ extension AppUpdater: SPUUpdaterDelegate {
     nonisolated func updater(_ updater: SPUUpdater, didFindValidUpdate item: SUAppcastItem) {
         let version = Self.version(of: item)
         Log.notice(.selfUpdate, "found", nil, ["version": version, "build": item.versionString])
-        MainActor.assumeIsolated { show("Downloading Waypoint \(version)…", busy: true) }
+        // Found isn't downloading: Sparkle also reports an update it resumes
+        // (already on disk) or defers to its own window.
+        MainActor.assumeIsolated { sparkleDownloading = false }
+    }
+
+    /// Only when a download actually starts.
+    nonisolated func updater(_ updater: SPUUpdater, willDownloadUpdate item: SUAppcastItem, with request: NSMutableURLRequest) {
+        let version = Self.version(of: item)
+        MainActor.assumeIsolated {
+            sparkleDownloading = true
+            show("Downloading Waypoint \(version)…", busy: true)
+        }
     }
 
     nonisolated func updater(_ updater: SPUUpdater, failedToDownloadUpdate item: SUAppcastItem, error: Error) {
@@ -260,6 +277,7 @@ extension AppUpdater: SPUUpdaterDelegate {
             // Sparkle's update wins over going back ourselves: it installs
             // when Waypoint quits, and the swap would race it.
             sparkleStaged = true
+            sparkleDownloading = false
             returnTask?.cancel()
             returnTask = nil
             discardReturn()
@@ -312,6 +330,7 @@ extension AppUpdater: SPUUpdaterDelegate {
     nonisolated func updater(_ updater: SPUUpdater, didFinishUpdateCycleFor updateCheck: SPUUpdateCheck, error: Error?) {
         MainActor.assumeIsolated {
             userInitiated = false
+            sparkleDownloading = false
             if readyVersion == nil, isBusy, status?.hasPrefix("Checking") == true { show(nil) }
             if checkPending {
                 checkPending = false

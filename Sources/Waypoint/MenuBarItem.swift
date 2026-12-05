@@ -68,6 +68,8 @@ final class MenuBarItem: NSObject, NSMenuDelegate {
             menu.addItem(ActionItem("Restart to Update Waypoint \(version)") { [appUpdater] in
                 appUpdater.restartToUpdate()
             })
+        } else if appUpdater.isDownloading {
+            menu.addItem(ActionItem("Downloading Update…", enabled: false) {})
         }
         menu.addItem(ActionItem("Check for Updates") { [model, appUpdater] in
             appUpdater.checkNow()

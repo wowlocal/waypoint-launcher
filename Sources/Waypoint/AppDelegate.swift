@@ -88,11 +88,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         menu.autoenablesItems = false
         GameMenuItems.add(to: menu, model: model)
         if !menu.items.isEmpty { menu.addItem(.separator()) }
-        // As in the app menu: one or the other. No version: the Dock menu
-        // names commands, not builds.
-        let update = appUpdater.readyVersion == nil
-            ? NSMenuItem(title: "Check for Updates", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
-            : NSMenuItem(title: "Restart to Update Waypoint", action: #selector(restartToUpdate(_:)), keyEquivalent: "")
+        // One update line, for where Waypoint's update stands. No version: the
+        // Dock menu names commands, not builds. While downloading, a dimmed
+        // line, since the Dock has no status line to show progress in.
+        let update: NSMenuItem
+        if appUpdater.readyVersion != nil {
+            update = NSMenuItem(title: "Restart to Update Waypoint", action: #selector(restartToUpdate(_:)), keyEquivalent: "")
+        } else if appUpdater.isDownloading {
+            update = NSMenuItem(title: "Downloading Update…", action: nil, keyEquivalent: "")
+            update.isEnabled = false
+        } else {
+            update = NSMenuItem(title: "Check for Updates", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+        }
         update.target = self
         menu.addItem(update)
         return menu
