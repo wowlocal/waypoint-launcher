@@ -36,7 +36,10 @@ private struct HearthstoneLoginReplay {
     }
 
     func play(_ token: LoginToken, log: String, overwrittenBy anotherToken: LoginToken? = nil,
-              processLifetime: String = "1", timeout: Duration = .seconds(15),
+              // Long enough for the check to see the process running and open
+              // its log on a busy Mac: it polls every 250 ms, and a log is only
+              // read while the process that writes it is alive.
+              processLifetime: String = "3", timeout: Duration = .seconds(15),
               otherLauncherAtHandoff: Bool = false,
               hasOtherLauncher: @Sendable () -> Bool = { false }) async throws -> HearthstoneLogin.Observation {
         let folder = root.appendingPathComponent("Logs/Hearthstone_\(UUID().uuidString)", isDirectory: true)
