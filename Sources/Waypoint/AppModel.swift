@@ -122,6 +122,13 @@ final class AppModel {
     /// storage alone), but nothing may write to it or be uninstalled.
     private var cleaningFolders: Set<String> = []
     private(set) var running: Set<String> = []
+    /// Games (`install.uid`, as the library order, so HotS keeps its place
+    /// across editions), the most recently played first: each moves to the
+    /// front when it's seen starting, whatever started it. Ranks the Dock and
+    /// menu bar menus; the library keeps the order the person chose.
+    @ObservationIgnored private var recentlyPlayed: [String] =
+        UserDefaults.standard.stringArray(forKey: AppModel.recentlyPlayedKey)
+        ?? UserDefaults.standard.string(forKey: AppModel.lastPlayedKey).map { [String($0.prefix { $0 != "@" })] } ?? []
     /// Game uid -> result of the last update check.
     private(set) var updates: [String: UpdateCheck] = [:]
     @ObservationIgnored private var updateCheckSchedule = UpdateCheckSchedule()
@@ -2084,6 +2091,21 @@ final class AppModel {
     /// The game launched last: signing in to an account gets the token for
     /// it, since each game needs one of its own.
     private static let lastPlayedKey = "lastPlayedGame"
+    private static let recentlyPlayedKey = "recentlyPlayedGames"
+
+    /// `games`, the most recently played first, then the rest as they were.
+    func recentlyPlayedFirst(_ games: [Game]) -> [Game] {
+        LibraryOrder.sorted(games, by: recentlyPlayed, id: \.install.uid)
+    }
+
+    private func notePlayed(_ started: Set<String>) {
+        guard !started.isEmpty else { return }
+        // Several at once (Waypoint opened with games running): keep their
+        // order among themselves.
+        let ids = recentlyPlayed.filter(started.contains) + started.filter { !recentlyPlayed.contains($0) }.sorted()
+        recentlyPlayed = Array((ids + recentlyPlayed.filter { !started.contains($0) }).prefix(50))
+        UserDefaults.standard.set(recentlyPlayed, forKey: Self.recentlyPlayedKey)
+    }
 
     /// The login page asks which game it signs in to (`app=`): the game
     /// launched last, else the first that can be played, else Hearthstone,
@@ -2332,11 +2354,14 @@ final class AppModel {
             windowsProcesses[game.id] = WineProcesses.gameAndLaunchers(
                 in: URL(fileURLWithPath: game.install.installPath), title: title, processes: processes)
         }
-        running = Set(discoveredGames.filter { game in
+        let nowRunning = Set(discoveredGames.filter { game in
             if game.install.platform == .windows { return windowsProcesses[game.id]?.isEmpty == false }
             guard let app = game.appURL else { return false }
             return RunningProcesses.isRunning(bundle: app, in: processes)
         }.map(\.id)).union(windowsSessions.keys)
+        let started = nowRunning.subtracting(running)
+        notePlayed(Set(discoveredGames.filter { started.contains($0.id) }.map(\.install.uid)))
+        running = nowRunning
         for game in windowsGames {
             for pid in windowsProcesses[game.id] ?? [] { observeWindowsExit(pid: pid, game: game) }
         }

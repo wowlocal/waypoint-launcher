@@ -1,24 +1,25 @@
 import AppKit
 import WaypointCore
 
-/// One line per game, with the command that game needs next: Play, Update,
-/// or Pause/Resume while it downloads. Shared by the menu bar item and the
-/// Dock menu so both say the same thing the same way.
+/// The games, by what each needs next: Play, Update, or a download to pause
+/// or resume, each under its own heading and the most recently played
+/// first. Shared by the menu bar item and the Dock menu so both say the
+/// same thing the same way.
 @MainActor
 enum GameMenuItems {
     static func add(to menu: NSMenu, model: AppModel) {
-        for game in model.games where game.isSupported {
+        var play: [NSMenuItem] = [], update: [NSMenuItem] = [], downloading: [NSMenuItem] = []
+        for game in model.recentlyPlayedFirst(model.games) where game.isSupported {
             if let item = downloadItem(uid: game.id, name: game.displayName, phase: model.phase(of: game), model: model) {
-                menu.addItem(item)
-                addCancelDownload(to: menu, uid: game.id, name: game.displayName, model: model)
-            } else if let update = model.availableUpdate(for: game), GameUpdate.canUpdate(game.install) {
-                menu.addItem(ActionItem("Update \(game.displayName) to \(update.latest.name)",
-                                        enabled: model.canUpdate(game)) { [model] in
+                downloading.append(item)
+            } else if model.availableUpdate(for: game) != nil, GameUpdate.canUpdate(game.install) {
+                let title = model.running.contains(game.id) ? "\(game.displayName) (running)" : game.displayName
+                update.append(ActionItem(title, enabled: model.canUpdate(game)) { [model] in
                     Task { await model.update(game) }
                 })
             } else {
-                let title = model.running.contains(game.id) ? "\(game.displayName) (running)" : "Play \(game.displayName)"
-                menu.addItem(ActionItem(title, enabled: model.canPlay(game)) { [model] in
+                let title = model.running.contains(game.id) ? "\(game.displayName) (running)" : game.displayName
+                play.append(ActionItem(title, enabled: model.canPlay(game)) { [model] in
                     // A Windows game has no app for macOS to bring forward:
                     // Waypoint does it, and only while it's the active app,
                     // which a Dock or menu bar click doesn't make it.
@@ -28,17 +29,24 @@ enum GameMenuItems {
             }
         }
         for product in model.installable {
-            let uid = model.installKey(for: product)
-            if let item = downloadItem(uid: uid, name: product.displayName, phase: model.phase(of: product), model: model) {
-                menu.addItem(item)
-                addCancelDownload(to: menu, uid: uid, name: product.displayName, model: model)
+            if let item = downloadItem(uid: model.installKey(for: product), name: product.displayName,
+                                       phase: model.phase(of: product), model: model) {
+                downloading.append(item)
             }
         }
+        addSection("Play", play, to: menu)
+        addSection("Update", update, to: menu)
+        addSection("Downloads", downloading, to: menu)
     }
 
-    private static func addCancelDownload(to menu: NSMenu, uid: String, name: String, model: AppModel) {
-        guard model.canCancelDownload(uid: uid) else { return }
-        menu.addItem(ActionItem("Cancel \(name) Download") { [model] in model.cancelDownload(uid: uid) })
+    private static func addSection(_ title: String, _ items: [NSMenuItem], to menu: NSMenu) {
+        guard !items.isEmpty else { return }
+        // A dimmed item rather than a section header: the Dock draws its
+        // menu itself, and only recent versions draw those.
+        let header = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+        header.isEnabled = false
+        menu.addItem(header)
+        items.forEach(menu.addItem)
     }
 
     private static func downloadItem(uid: String, name: String, phase: AppModel.Phase, model: AppModel) -> NSMenuItem? {
