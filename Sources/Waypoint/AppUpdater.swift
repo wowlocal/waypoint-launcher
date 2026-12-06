@@ -49,7 +49,12 @@ final class AppUpdater: NSObject {
     /// A check asked for while Sparkle was busy: runs when its cycle ends.
     @ObservationIgnored private var checkPending = false
 
-    override init() {
+    private var playing: Bool
+    private var deferredCheck = false
+    private var backgroundReturn = false
+
+    init(playing: Bool) {
+        self.playing = playing
         super.init()
         guard let feed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String else {
             Log.info(.selfUpdate, "disabled", "no feed in this build")
@@ -59,10 +64,30 @@ final class AppUpdater: NSObject {
         let controller = SPUStandardUpdaterController(startingUpdater: true, updaterDelegate: self, userDriverDelegate: nil)
         controller.updater.automaticallyDownloadsUpdates = true
         self.controller = controller
-        controller.updater.checkForUpdatesInBackground()
+        if playing { deferredCheck = true }
+        else { controller.updater.checkForUpdatesInBackground() }
         // A tip build whose tips were turned off goes back to the release,
         // quietly: problems are only logged at launch.
         if running == .tip, !receivesTips { returnToRelease(asked: false) }
+    }
+
+    func gameplayChanged(_ playing: Bool) {
+        self.playing = playing
+        if playing {
+            if backgroundReturn {
+                returnTask?.cancel()
+                returnTask = nil
+            }
+        } else {
+            runDeferredCheck()
+            if running == .tip, !receivesTips { returnToRelease(asked: false) }
+        }
+    }
+
+    private func runDeferredCheck() {
+        guard deferredCheck, !playing, readyVersion == nil, let controller, !controller.updater.sessionInProgress else { return }
+        deferredCheck = false
+        controller.updater.checkForUpdatesInBackground()
     }
 
     /// Settings ▸ General ▸ "Get tip builds". On: check the tip feed now.
@@ -109,7 +134,7 @@ final class AppUpdater: NSObject {
     /// Sparkle takes care of it as a normal update instead. `asked`: the
     /// person just turned tips off, so say what goes wrong.
     private func returnToRelease(asked: Bool) {
-        guard returnTask == nil, stagedReturn == nil else { return }
+        guard asked || !playing, returnTask == nil, stagedReturn == nil else { return }
         if sparkleStaged {
             // Sparkle's update installs first; the next launch goes back.
             if asked { show("Waypoint goes back to releases after the waiting update installs.", clearAfter: 8) }
@@ -119,6 +144,7 @@ final class AppUpdater: NSObject {
         let current = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? ""
         let bundle = Bundle.main.bundleURL
         if asked { show("Downloading the latest release…", busy: true) }
+        backgroundReturn = !asked
         returnTask = Task { [weak self] in
             do {
                 let release = try await ReleaseReturn.latest(feed: URL(string: ReleaseChannel.stableFeed)!)
@@ -186,6 +212,7 @@ final class AppUpdater: NSObject {
             checkPending = true
             return
         }
+        deferredCheck = false
         userInitiated = true
         Log.info(.selfUpdate, "check_requested")
         show("Checking for Waypoint updates…", busy: true)
@@ -236,6 +263,18 @@ final class AppUpdater: NSObject {
 
 // Sparkle calls its delegate on the main thread.
 extension AppUpdater: SPUUpdaterDelegate {
+    nonisolated func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
+        try MainActor.assumeIsolated { try deferBackgroundCheckDuringPlay() }
+    }
+
+    private func deferBackgroundCheckDuringPlay() throws {
+        if playing && !userInitiated {
+            deferredCheck = true
+            throw NSError(domain: SUSparkleErrorDomain, code: Int(SUError.noUpdateError.rawValue),
+                          userInfo: [NSLocalizedDescriptionKey: "Checking after the game quits."])
+        }
+    }
+
     /// The tip feed while tips are on, else the release feed.
     nonisolated func feedURLString(for updater: SPUUpdater) -> String? {
         ReleaseChannel.feed(receivesTips: ReleaseChannel.receivesTips())
@@ -335,6 +374,8 @@ extension AppUpdater: SPUUpdaterDelegate {
             if checkPending {
                 checkPending = false
                 DispatchQueue.main.async { [weak self] in self?.checkNow() }
+            } else if deferredCheck, !playing {
+                DispatchQueue.main.async { [weak self] in self?.runDeferredCheck() }
             }
         }
     }
@@ -342,6 +383,7 @@ extension AppUpdater: SPUUpdaterDelegate {
     /// While tips are off, never a tip build, whatever Sparkle finds.
     nonisolated func updater(_ updater: SPUUpdater, shouldProceedWithUpdate item: SUAppcastItem,
                              updateCheck: SPUUpdateCheck) throws {
+        try MainActor.assumeIsolated { try deferBackgroundCheckDuringPlay() }
         if ReleaseChannel.isTipBuild(item.versionString), !ReleaseChannel.receivesTips() {
             throw NSError(domain: SUSparkleErrorDomain, code: Int(SUError.noUpdateError.rawValue),
                           userInfo: [NSLocalizedDescriptionKey: "Tip builds are turned off."])

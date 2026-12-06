@@ -98,6 +98,8 @@ final class AppModel {
     private var lastCatalogAttempt: Date?
     private var lastCatalogRegion: Region?
     private var discoveredGames: [Game] = []
+    @ObservationIgnored private var nativeGameDirectories = Set<String>()
+    @ObservationIgnored private var nativeExitObservers: [pid_t: any DispatchSourceProcess] = [:]
     private var pendingHeroesInstall: ProductInstall? {
         downloads.values.compactMap(\.request).first { $0.install.productCode == "hero" }?.install
     }
@@ -137,7 +139,15 @@ final class AppModel {
     @ObservationIgnored private var confirmedUpdates: [String: String] = [:]
     private(set) var automaticUpdates = AutomaticUpdatePreferences.load()
     @ObservationIgnored private var automaticUpdateTask: Task<Void, Never>?
+    @ObservationIgnored private var forceBackgroundCheck = false
+    @ObservationIgnored private var catalogCheckRequested = false
+    @ObservationIgnored private var stoppingBackgroundCheck: Task<Void, Never>?
+    @ObservationIgnored private var backgroundCheck: Task<Void, Never>?
+    @ObservationIgnored var gameplayChanged: ((Bool) -> Void)?
+    private(set) var backgroundWorkSuspended = false
+    @ObservationIgnored private var needsAccountSetup = false
     @ObservationIgnored private var automaticUpdateTimer: Timer?
+    @ObservationIgnored private var updateAllTask: Task<Void, Never>?
     private(set) var isUpdatingAll = false
     /// Games whose last version check failed. Their last known result stays
     /// on screen for manual updates; automatic updates wait for a fresh one.
@@ -150,7 +160,7 @@ final class AppModel {
     var regionOverride: Region? {
         didSet {
             UserDefaults.standard.set(regionOverride?.rawValue, forKey: "regionOverride")
-            Task { await refreshCatalog() }
+            requestBackgroundCheck(refreshCatalog: true)
         }
     }
 
@@ -352,10 +362,10 @@ final class AppModel {
         rememberEarlierInstallLocations()
         let center = NSWorkspace.shared.notificationCenter
         for name in [NSWorkspace.didLaunchApplicationNotification, NSWorkspace.didTerminateApplicationNotification] {
-            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] notification in
+                let pid = (notification.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication)?.processIdentifier
                 MainActor.assumeIsolated {
-                    self?.refreshRunning()
-                    Task { await self?.pauseAutomaticUpdatesForBattleNet() }
+                    self?.workspaceApplicationChanged(pid: pid, launched: name == NSWorkspace.didLaunchApplicationNotification)
                 }
             })
         }
@@ -369,8 +379,10 @@ final class AppModel {
         for name in [NSWorkspace.didMountNotification, NSWorkspace.didUnmountNotification, NSWorkspace.didRenameVolumeNotification] {
             observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    self?.scanOffMainThreadOnce()
-                    if name == NSWorkspace.didMountNotification { self?.rememberEarlierInstallLocations() }
+                    guard let self else { return }
+                    // A real eject or mount changes which folders can be used, even during play.
+                    self.scanOffMainThreadOnce()
+                    if name == NSWorkspace.didMountNotification { self.rememberEarlierInstallLocations() }
                 }
             })
         }
@@ -379,21 +391,67 @@ final class AppModel {
         observers.append(NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated {
-                self?.reloadOffMainThread()
-                self?.rememberEarlierInstallLocations()
-                _ = Task {
-                    // Both go by the games the scan finds.
-                    while let scan = self?.scanOffMainThread { await scan.value }
-                    await self?.refreshCatalog()
-                    await self?.checkForUpdates()
-                }
+                self?.refreshLibraryInBackground()
             }
         })
+        requestBackgroundCheck(refreshCatalog: true)
         Task {
-            await refreshCatalog()
-            await checkForUpdates()
+            await WebSession.deleteAll(except: Set(accounts.map(\.session)))
+            needsAccountSetup = true
+            startAccountSetupIfNeeded()
         }
-        Task { await setUpAccounts() }
+    }
+
+    private func workspaceApplicationChanged(pid: pid_t?, launched: Bool) {
+        if backgroundWorkSuspended, !nativeGameDirectories.isEmpty {
+            // Game exits have their own process sources. For launches, the kernel
+            // identifies the executable without reading every app bundle from disk.
+            if !launched { return }
+            if let pid, let path = RunningProcesses.executablePath(of: pid),
+               !nativeGameDirectories.contains(URL(fileURLWithPath: path).deletingLastPathComponent().path) { return }
+        }
+        refreshRunning()
+        if !backgroundWorkSuspended { Task { await pauseAutomaticUpdatesForBattleNet() } }
+    }
+
+    private func startAccountSetupIfNeeded() {
+        Task {
+            guard needsAccountSetup, !backgroundWorkSuspended else { return }
+            needsAccountSetup = false
+            await setUpAccounts()
+        }
+    }
+
+    private func refreshLibraryInBackground() {
+        guard !backgroundWorkSuspended, !isPreparingToQuit else { return }
+        reloadOffMainThread()
+        rememberEarlierInstallLocations()
+        requestBackgroundCheck(refreshCatalog: true)
+    }
+
+    func requestBackgroundCheck(refreshCatalog: Bool = false, force: Bool = false) {
+        guard !backgroundWorkSuspended, !isPreparingToQuit else { return }
+        if refreshCatalog { catalogCheckRequested = true }
+        if force { forceBackgroundCheck = true }
+        guard backgroundCheck == nil else { return }
+        let previous = stoppingBackgroundCheck
+        backgroundCheck = Task {
+            await previous?.value
+            if !Task.isCancelled { stoppingBackgroundCheck = nil }
+            defer { if !Task.isCancelled { backgroundCheck = nil } }
+            while let scan = scanOffMainThread { await scan.value }
+            guard !Task.isCancelled else { return }
+            repeat {
+                if catalogCheckRequested {
+                    catalogCheckRequested = false
+                    await self.refreshCatalog()
+                }
+                guard !Task.isCancelled else { return }
+                let force = forceBackgroundCheck
+                forceBackgroundCheck = false
+                await checkForUpdatesInBackground(force: force)
+            } while (catalogCheckRequested || forceBackgroundCheck) && !Task.isCancelled
+        }
     }
 
     /// Fills in Battle.net's records of the games Waypoint installed, off
@@ -402,6 +460,7 @@ final class AppModel {
     /// Run inline, that held up every return to Waypoint. One repair runs at
     /// a time; a request made meanwhile runs when it ends.
     private func repairInstallMetadata() {
+        guard !backgroundWorkSuspended else { return }
         guard metadataRepair == nil else {
             repairsMetadataAgain = true
             return
@@ -416,7 +475,9 @@ final class AppModel {
                 repaired = nil
             } else {
                 do {
-                    repaired = try BattleNetInstallMetadata.repair(store: store, agentDatabase: database)
+                    repaired = try BattleNetInstallMetadata.repair(store: store, agentDatabase: database, checkCancellation: Task.checkCancellation)
+                } catch is CancellationError {
+                    // The last game exiting schedules the next repair.
                 } catch UpdateError.battleNetRunning {
                     repaired = nil // It started meanwhile.
                 } catch {
@@ -429,6 +490,7 @@ final class AppModel {
 
     private func metadataRepairEnded(_ repaired: Int?) {
         metadataRepair = nil
+        guard !backgroundWorkSuspended else { repairsMetadataAgain = false; return }
         if repairsMetadataAgain {
             repairsMetadataAgain = false
             repairInstallMetadata()
@@ -459,8 +521,8 @@ final class AppModel {
     }
 
     func reload() {
-        repairInstallMetadata()
         rescan()
+        repairInstallMetadata()
     }
 
     /// `reload` for coming back to Waypoint, which happens far more often
@@ -518,7 +580,7 @@ final class AppModel {
         }
         if scansAgain {
             scansAgain = false
-            scanOffMainThreadOnce()
+            if !backgroundWorkSuspended { scanOffMainThreadOnce() }
         }
     }
 
@@ -531,14 +593,14 @@ final class AppModel {
         let found = library.games(otherDrives: &otherDrives)
         unreadGames = otherDrives.unread
         show(found, processes: nil)
-        if otherDrives.skipped { scanOffMainThreadOnce() }
+        if otherDrives.skipped, !backgroundWorkSuspended { scanOffMainThreadOnce() }
     }
 
     /// `found`: the games on record, installed or not. `processes`: the
     /// process list read with them, or nil to read it now.
     private func show(_ found: [Game], processes: [(pid: pid_t, path: String)]?) {
         scansShown += 1
-        downloadQueue.restoreAvailableJobs()
+        downloadQueue.restoreAvailableJobs(duringGameplay: backgroundWorkSuspended)
         // Battle.net's records outlive a game whose files are gone (moved to
         // the Trash, or uninstalled here): only what's on disk is listed.
         discoveredGames = found.filter(\.isInstalled)
@@ -636,7 +698,7 @@ final class AppModel {
         if let job = downloads[game.id] {
             guard job.isAutomaticUpdate, job.state == .paused else { return nil }
             if !automaticHoursOpen { return "Resumes at \(automaticStartTime)" }
-            return isPlaying ? "Resumes when you stop playing" : "Resumes automatically"
+            return "Resumes automatically"
         }
         guard let check = availableUpdate(for: game), willUpdateAutomatically(game, to: check.latest.buildConfig) else { return nil }
         if !automaticHoursOpen { return "Downloads at \(automaticStartTime)" }
@@ -649,12 +711,19 @@ final class AppModel {
     /// attention") isn't play, and doesn't hold every other game's updates.
     private var isPlaying: Bool {
         running.contains { uid in
-            if case .failed = phases[uid] { false } else { true }
+            if let game = discoveredGames.first(where: { $0.id == uid }), game.install.platform == .windows,
+               WindowsTitle.forInstall(game.install) != .heroes {
+                // A Wine helper can exist before the launch succeeds, or after it stalls.
+                switch phases[uid] {
+                case .preparingWindows, .signingIn, .launching, .failed: return false
+                default: break
+                }
+            }
+            return true
         }
     }
 
-    /// An automatic update the schedule paused (outside the hours, while
-    /// playing, or for Battle.net): its row offers Update Now.
+    /// An automatic update paused for its schedule or Battle.net offers Update Now.
     func isWaitingForSchedule(uid: String) -> Bool {
         downloads[uid].map { $0.isAutomaticUpdate && $0.state == .paused } ?? false
     }
@@ -667,22 +736,8 @@ final class AppModel {
     /// older build over a newer one. Verified data is reused either way.
     /// Without a version check yet (just launched, offline), it resumes.
     func updateNow(uid: String) async {
-        guard isWaitingForSchedule(uid: uid), canResumeDownload(uid: uid), let job = downloads[uid],
-              let game = games.first(where: { $0.id == uid }) else { return }
-        let installChanged = job.request?.install != game.install
-        let liveBuildChanged = availableUpdate(for: game).map { $0.latest.buildConfig != job.request?.target?.buildConfig } ?? false
-        guard installChanged || liveBuildChanged else {
-            await resumeDownload(uid: uid)
-            return
-        }
-        Log.notice(.gameUpdate, "update_now_replans", nil, ["uid": uid, "installChanged": installChanged])
-        guard discardDownload(uid: uid) else { return }
-        // The last check was for the game as it was: ask again, so the
-        // fresh update never targets a build older than what's on disk. With
-        // no answer, the game is as on disk, and its row offers Update.
-        if availableUpdate(for: game) == nil { await checkForUpdates(force: true, announces: false) }
-        guard let current = games.first(where: { $0.id == uid }), availableUpdate(for: current) != nil else { return }
-        await update(current)
+        guard isWaitingForSchedule(uid: uid) else { return }
+        await resumeDownload(uid: uid)
     }
 
     /// "2:00 AM" or "02:00", as the Mac's settings show times. The hours are
@@ -744,19 +799,52 @@ final class AppModel {
     /// until it finishes or they cancel it, just as Update All Games stops.
     private var automaticUpdatesHeld: Bool { downloads.values.contains { $0.isTakenOverFromSchedule } }
 
+    /// Pause once per play session. A deliberate Resume during play must survive
+    /// subsequent workspace notifications, including a second game starting.
+    private func updateGameplaySuspension() {
+        let playing = isPlaying
+        guard playing != backgroundWorkSuspended else { return }
+        backgroundWorkSuspended = playing
+        Log.info(.app, playing ? "background_work_suspended" : "background_work_resumed")
+        if playing {
+            updateAllTask?.cancel()
+            downloadQueue.pauseForGameplay()
+            if let backgroundCheck {
+                backgroundCheck.cancel()
+                stoppingBackgroundCheck = backgroundCheck
+                self.backgroundCheck = nil
+            }
+            automaticUpdateTask?.cancel()
+            metadataRepair?.cancel()
+            metadataRepairRetry?.cancel()
+            metadataRepairRetry = nil
+            artworkDownload?.cancel()
+        } else {
+            Task {
+                guard !backgroundWorkSuspended, !isPreparingToQuit else { return }
+                refreshLibraryInBackground()
+                startAccountSetupIfNeeded()
+                downloadArtwork(region: regionOverride ?? Region.preferred(games: games))
+            }
+        }
+        gameplayChanged?(playing)
+    }
+
     /// Re-arm for wall-clock boundaries rather than waiting for the normal
     /// thirty-minute update poll. Only scheduler-owned jobs may be resumed.
     func scheduleAutomaticUpdates() {
         automaticUpdateTimer?.invalidate()
         automaticUpdateTimer = nil
         guard !isPreparingToQuit else { return }
+        updateGameplaySuspension()
+        guard !backgroundWorkSuspended else { return }
         let hoursOpen = automaticUpdates.allowsDownloads()
         if automaticHoursOpen != hoursOpen { automaticHoursOpen = hoursOpen }
         if let boundary = automaticUpdates.nextBoundary() {
             let timer = Timer(fire: boundary, interval: 0, repeats: false) { [weak self] _ in
                 Task { @MainActor in
                     self?.scheduleAutomaticUpdates()
-                    await self?.checkForUpdatesInBackground()
+                    self?.requestBackgroundCheck()
                 }
             }
             automaticUpdateTimer = timer
@@ -766,7 +854,7 @@ final class AppModel {
         for (uid, job) in downloads where job.isAutomaticUpdate {
             let build = job.request?.target?.buildConfig ?? ""
             let game = games.first { $0.id == uid }
-            if isPlaying || !automaticUpdates.allowsUpdate(gameID: uid, build: build)
+            if !automaticUpdates.allowsUpdate(gameID: uid, build: build)
                 || game.map({ !automaticFolderIsAvailable(for: $0) }) ?? true { job.pause() }
         }
         guard automaticUpdateTask == nil, !isUpdatingAll, !hasActiveDownloads, !automaticUpdatesHeld, !isPlaying,
@@ -782,19 +870,19 @@ final class AppModel {
         // This runs whenever the running apps change, so everything cheap
         // comes first: the drives are read and Blizzard asked only when the
         // last known results say an update could start now.
-        guard nextAutomaticUpdate() != nil, await Self.battleNetIsClosed() else { return }
+        guard nextAutomaticUpdate() != nil, await Self.battleNetIsClosed(), !Task.isCancelled, !isPlaying else { return }
         // A new live build alone is not enough: another launcher may have
         // installed it since our last scan. Re-read before planning any write.
         scanOffMainThreadOnce()
         await scansFinished()
         guard await checkForUpdates(force: true, announces: false) else { return }
-        while !isPreparingToQuit, !isUpdatingAll, automaticUpdates.allowsDownloads(), !hasActiveDownloads {
+        while !Task.isCancelled, !isPlaying, !isPreparingToQuit, !isUpdatingAll, automaticUpdates.allowsDownloads(), !hasActiveDownloads {
             guard await Self.battleNetIsClosed() else { return }
             // Library order is also download priority, with no second list
             // of priorities to maintain. New automatic work waits for manual downloads.
             guard let selected = nextAutomaticUpdate(), let game = games.first(where: { $0.id == selected.id }) else { return }
             let volume = await Self.volumeUUID(game.install.installPath)
-            guard !isPreparingToQuit, !isUpdatingAll, !hasActiveDownloads,
+            guard !Task.isCancelled, !isPreparingToQuit, !isUpdatingAll, !hasActiveDownloads,
                   let current = games.first(where: { $0.id == game.id }),
                   current.install == game.install, let check = availableUpdate(for: current),
                   automaticUpdates.allowsUpdate(gameID: current.id, build: check.latest.buildConfig),
@@ -878,18 +966,25 @@ final class AppModel {
     func updateAllGames() async {
         guard canUpdateAllGames else { return }
         isUpdatingAll = true
-        defer {
-            isUpdatingAll = false
-            scheduleAutomaticUpdates()
-        }
+        let task = Task { await runUpdateAllGames() }
+        updateAllTask = task
+        await task.value
+        updateAllTask = nil
+        isUpdatingAll = false
+        scheduleAutomaticUpdates()
+    }
+
+    private func runUpdateAllGames() async {
         // Let an already-running automatic update finish; no second batch
         // starts alongside it. Paused or failed jobs still need manual Resume.
         await automaticUpdateTask?.value
+        guard !Task.isCancelled else { return }
         scanOffMainThreadOnce()
         await scansFinished()
+        guard !Task.isCancelled else { return }
         await checkForUpdates(force: true)
         for uid in games.map(\.id) {
-            guard !isPreparingToQuit else { return }
+            guard !Task.isCancelled, !isPreparingToQuit else { return }
             guard let game = games.first(where: { $0.id == uid }), availableUpdate(for: game) != nil,
                   canUpdate(game), automaticFolderIsAvailable(for: game) else { continue }
             await update(game)
@@ -934,20 +1029,20 @@ final class AppModel {
     /// notifications on, a build not seen before has the installs read again
     /// (another launcher may have installed it meanwhile) and checked once
     /// more before it's announced.
-    func checkForUpdatesInBackground() async {
-        guard !isPreparingToQuit else { return }
+    private func checkForUpdatesInBackground(force: Bool) async {
+        guard !isPreparingToQuit, !backgroundWorkSuspended, !Task.isCancelled else { return }
         defer { scheduleAutomaticUpdates() }
         guard UserDefaults.standard.bool(forKey: BackgroundPreferences.notificationsKey) else {
-            await checkForUpdates()
+            await checkForUpdates(force: force)
             return
         }
-        guard await checkForUpdates(announces: false) else { return }
+        guard await checkForUpdates(force: force, announces: false) else { return }
         let new = discoveredGames.compactMap { game -> (String, String)? in
             guard let latest = availableUpdate(for: game)?.latest.buildConfig,
                   confirmedUpdates[game.id] != latest else { return nil }
             return (game.id, latest)
         }
-        guard !new.isEmpty, !isPreparingToQuit else { return }
+        guard !new.isEmpty, !isPreparingToQuit, !backgroundWorkSuspended, !Task.isCancelled else { return }
         scanOffMainThreadOnce()
         await scansFinished()
         // Refused only while another check runs; this one's turn comes next
@@ -963,9 +1058,12 @@ final class AppModel {
     /// as that check's follow-up pass instead.
     @discardableResult
     func checkForUpdates(force: Bool = false, announces: Bool = true) async -> Bool {
+        if !Task.isCancelled, backgroundWorkSuspended, force, let cancelled = stoppingBackgroundCheck {
+            await cancelled.value
+        }
         // Do not consume the throttle on startup before external drives are read.
         while let scan = scanOffMainThread { await scan.value }
-        guard !isPreparingToQuit,
+        guard !isPreparingToQuit, !Task.isCancelled,
               updateCheckSchedule.request(force: force, announces: announces) else { return false }
         defer {
             updateCheckSchedule.cancel()
@@ -975,6 +1073,7 @@ final class AppModel {
         repeat {
             for game in discoveredGames where (game.family != .other || GameUpdate.canUpdate(game.install)) && game.isInstalled {
                 do {
+                    guard !Task.isCancelled else { return false }
                     let check = try await GameUpdate(install: game.install).check()
                     // A scan, uninstall or download can finish while the request is in flight.
                     guard !isPreparingToQuit, let current = discoveredGames.first(where: { $0.id == game.id }),
@@ -994,6 +1093,7 @@ final class AppModel {
                 } catch {
                     // Keep the last result: a check that fails right after
                     // wake must not hide a waiting update or offer Play.
+                    guard !Task.isCancelled else { return false }
                     unconfirmedUpdates.insert(game.id)
                     Log.warning(.gameUpdate, "check_failed", nil, ["uid": game.id, "error": error])
                 }
@@ -1008,7 +1108,7 @@ final class AppModel {
     /// every file and repairs what's broken.
     func update(_ game: Game, verify: Bool = false) async {
         let volume = await Self.volumeUUID(game.install.installPath)
-        guard canUpdate(game) else { return }
+        guard !Task.isCancelled, canUpdate(game) else { return }
         defer { ProcessMemory.releaseFreed() }
         Log.info(.gameUpdate, "requested", nil, ["uid": game.id, "verify": verify])
         await startDownload(DownloadRequest(kind: .update, install: game.install,
@@ -1051,23 +1151,25 @@ final class AppModel {
 
     private func refreshCatalog() async {
         let region = regionOverride ?? Region.preferred(games: games)
-        guard !isRefreshingCatalog,
+        guard !backgroundWorkSuspended, !Task.isCancelled, !isRefreshingCatalog,
               lastCatalogRegion != region || (lastCatalogAttempt.map({ Date().timeIntervalSince($0) > 15 * 60 }) ?? true) else { return }
         isRefreshingCatalog = true
         lastCatalogAttempt = Date()
         lastCatalogRegion = region
         defer {
             isRefreshingCatalog = false
-            if region != (regionOverride ?? Region.preferred(games: games)) { Task { await refreshCatalog() } }
+            if Task.isCancelled { lastCatalogAttempt = nil }
         }
         do {
             let withoutArtwork = !askedForArtwork && ProductCatalog.shared.lacksArtwork
             try await ProductCatalog.shared.refresh(region: region, force: withoutArtwork)
+            guard !Task.isCancelled, !backgroundWorkSuspended else { return }
             askedForArtwork = true
             catalogRevision += 1
             reload()
             downloadArtwork(region: region)
         } catch {
+            guard !Task.isCancelled else { return }
             Log.warning(.library, "catalog_refresh_failed", nil, ["error": error])
         }
     }
@@ -1080,7 +1182,7 @@ final class AppModel {
     /// disk and no request, and one that failed isn't asked for again in
     /// this run.
     private func downloadArtwork(region: Region) {
-        guard showsArtwork, artworkDownload == nil else { return }
+        guard !backgroundWorkSuspended, showsArtwork, artworkDownload == nil else { return }
         let hashes = Set(InstallableProduct.all.compactMap(\.artwork).flatMap { [$0.keyArt, $0.icon].compactMap { $0 } })
             .subtracting(missingArtwork)
         guard !hashes.isEmpty else { return }
@@ -1102,7 +1204,7 @@ final class AppModel {
     private func artworkDownloadEnded(failed: Set<String>, region: Region, stopped: Bool) {
         artworkDownload = nil
         guard showsArtwork else { return }
-        missingArtwork.formUnion(failed)
+        if !stopped { missingArtwork.formUnion(failed) }
         // Turned off and on again while it ran: it was stopped, so start over.
         if stopped { downloadArtwork(region: region) }
     }
@@ -1274,6 +1376,7 @@ final class AppModel {
     private func rememberEarlierInstallLocations() {
         // One look at a time; one asked for meanwhile (a drive connected)
         // follows it.
+        guard !backgroundWorkSuspended else { return }
         guard rememberingEarlierInstalls == nil else {
             remembersEarlierInstallsAgain = true
             return
@@ -1331,7 +1434,7 @@ final class AppModel {
         if result == .completed {
             if let request, request.kind == .install { await rememberInstallLocation(request.install) }
             reload()
-            await checkForUpdates(force: true)
+            requestBackgroundCheck(force: true)
         }
     }
 
@@ -1455,12 +1558,29 @@ final class AppModel {
     }
 
     func canResumeDownload(uid: String) -> Bool {
-        !isPreparingToQuit && downloads[uid]?.canResume == true && !running.contains(uid) && !isUninstalling(uid: uid) &&
-            !games.contains { $0.id == uid && $0.isOffline }
+        guard !isPreparingToQuit, let job = downloads[uid], job.canResume, !running.contains(uid),
+              !isUninstalling(uid: uid), !games.contains(where: { $0.id == uid && $0.isOffline }),
+              let install = job.request?.install else { return false }
+        guard !running.isEmpty else { return true }
+        let folder = Self.folderKey(install.installPath)
+        return !discoveredGames.contains { isRunning($0) && Self.folderKey($0.install.installPath) == folder }
     }
 
     func resumeDownload(uid: String) async {
         guard canResumeDownload(uid: uid) else { return }
+        if isAutomaticDownload(uid: uid), let job = downloads[uid], let game = games.first(where: { $0.id == uid }) {
+            let installChanged = job.request?.install != game.install
+            let liveBuildChanged = availableUpdate(for: game).map { $0.latest.buildConfig != job.request?.target?.buildConfig } ?? false
+            if installChanged || liveBuildChanged {
+                Log.notice(.gameUpdate, "update_now_replans", nil, ["uid": uid, "installChanged": installChanged])
+                guard discardDownload(uid: uid) else { return }
+                if availableUpdate(for: game) == nil { await checkForUpdates(force: true, announces: false) }
+                guard let current = games.first(where: { $0.id == uid }), availableUpdate(for: current) != nil,
+                      automaticFolderIsAvailable(for: current) else { return }
+                await update(current)
+                return
+            }
+        }
         takeManualControl(of: uid)
         defer { ProcessMemory.releaseFreed() }
         Log.notice(.cdn, "resume_requested", nil, ["uid": uid])
@@ -2071,10 +2191,11 @@ final class AppModel {
     /// finds out who is signed in to the session from before Waypoint had
     /// accounts.
     private func setUpAccounts() async {
-        await WebSession.deleteAll(except: Set(accounts.map(\.session)))
         for account in accounts where account.battleTag == nil {
+            guard !backgroundWorkSuspended else { needsAccountSetup = true; return }
             await refreshProfile(account.id)
         }
+        guard !backgroundWorkSuspended else { needsAccountSetup = true; return }
         let adoptedKey = "adoptedSharedWebSession"
         guard accounts.isEmpty, !UserDefaults.standard.bool(forKey: adoptedKey) else { return }
         UserDefaults.standard.set(true, forKey: adoptedKey)
@@ -2354,11 +2475,27 @@ final class AppModel {
             windowsProcesses[game.id] = WineProcesses.gameAndLaunchers(
                 in: URL(fileURLWithPath: game.install.installPath), title: title, processes: processes)
         }
-        let nowRunning = Set(discoveredGames.filter { game in
-            if game.install.platform == .windows { return windowsProcesses[game.id]?.isEmpty == false }
-            guard let app = game.appURL else { return false }
-            return RunningProcesses.isRunning(bundle: app, in: processes)
-        }.map(\.id)).union(windowsSessions.keys)
+        var nowRunning = Set(windowsSessions.keys)
+        var directories: Set<String> = []
+        var nativePIDs: Set<pid_t> = []
+        var allPathsKnown = true
+        for game in discoveredGames {
+            if game.install.platform == .windows {
+                if windowsProcesses[game.id]?.isEmpty == false { nowRunning.insert(game.id) }
+                allPathsKnown = false
+                continue
+            }
+            guard let app = game.appURL, let path = RunningProcesses.kernelPath(of: app) else {
+                allPathsKnown = false
+                continue
+            }
+            directories.insert(path + "/Contents/MacOS")
+            let matches = RunningProcesses.gamePIDs(bundlePath: path, in: processes)
+            if !matches.isEmpty { nowRunning.insert(game.id) }
+            nativePIDs.formUnion(matches)
+        }
+        nativeGameDirectories = allPathsKnown ? directories : []
+        observeNativeExits(nativePIDs)
         let started = nowRunning.subtracting(running)
         notePlayed(Set(discoveredGames.filter { started.contains($0.id) }.map(\.install.uid)))
         running = nowRunning
@@ -2366,6 +2503,20 @@ final class AppModel {
             for pid in windowsProcesses[game.id] ?? [] { observeWindowsExit(pid: pid, game: game) }
         }
         scheduleAutomaticUpdates()
+    }
+
+    private func observeNativeExits(_ pids: Set<pid_t>) {
+        for pid in Set(nativeExitObservers.keys).subtracting(pids) {
+            nativeExitObservers.removeValue(forKey: pid)?.cancel()
+        }
+        for pid in pids where nativeExitObservers[pid] == nil {
+            let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
+            source.setEventHandler { [weak self] in
+                MainActor.assumeIsolated { self?.refreshRunning() }
+            }
+            nativeExitObservers[pid] = source
+            source.activate()
+        }
     }
 
     private func observeWindowsExit(pid: Int32, game: Game) {

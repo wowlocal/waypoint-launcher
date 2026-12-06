@@ -590,11 +590,28 @@ public enum RunningProcesses {
     /// costs a round trip for every running app.
     public static func isRunning(bundle: URL, in processes: [(pid: pid_t, path: String)]) -> Bool {
         guard let path = kernelPath(of: bundle) else { return false }
-        let folder = Array((path + "/Contents/MacOS/").utf8)
-        return processes.contains { process in
+        return !gamePIDs(bundlePath: path, in: processes).isEmpty
+    }
+
+    /// The same matches used for the running state, so exit notifications can
+    /// follow the actual client even when Launch Services doesn't report its exit.
+    public static func gamePIDs(bundlePath: String, in processes: [(pid: pid_t, path: String)]) -> [pid_t] {
+        let folder = Array((bundlePath + "/Contents/MacOS/").utf8)
+        return processes.compactMap { process in
             let executable = process.path.utf8
             return executable.starts(with: folder) && !executable.dropFirst(folder.count).contains(UInt8(ascii: "/"))
+                ? process.pid : nil
         }
+    }
+
+    public static func executablePath(of pid: pid_t) -> String? {
+        var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
+        return executablePath(of: pid, buffer: &buffer)
+    }
+
+    private static func executablePath(of pid: pid_t, buffer: inout [CChar]) -> String? {
+        guard pid > 0, proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
+        return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 
     /// The path the kernel has for the file at `url`, which is how
@@ -617,8 +634,7 @@ public enum RunningProcesses {
         let count = Int(proc_listallpids(&pids, Int32(capacity * MemoryLayout<pid_t>.size)))
         var buffer = [CChar](repeating: 0, count: 4 * Int(MAXPATHLEN))
         return pids.prefix(max(count, 0)).compactMap { pid in
-            guard pid > 0, proc_pidpath(pid, &buffer, UInt32(buffer.count)) > 0 else { return nil }
-            return (pid, String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self))
+            executablePath(of: pid, buffer: &buffer).map { (pid, $0) }
         }
     }
 }

@@ -141,6 +141,16 @@ public final class DownloadJob {
         task.cancel()
     }
 
+    /// Gameplay takes scheduled work out of the scheduler until the person
+    /// resumes it. A checkpoint write failure must still stop the transfer.
+    func pauseForGameplay() {
+        if isAutomaticUpdate, let checkpoint {
+            checkpoint.record.automaticUpdate = false
+            checkpointIfNeeded(force: true)
+        }
+        pause()
+    }
+
     public func waitUntilStopped() async { if let task { _ = await task.value } }
 
     /// A user's Pause or Resume takes precedence over the schedule, including

@@ -23,16 +23,18 @@ public enum BattleNetInstallMetadata {
 
     @discardableResult
     public static func repair(store: InstallStateStore = InstallStateStore(),
-                              agentDatabase: URL = ProductDB.agentDatabaseURL) throws -> Int {
+                              agentDatabase: URL = ProductDB.agentDatabaseURL,
+                              checkCancellation: () throws -> Void = {}) throws -> Int {
         writers.lock()
         defer { writers.unlock() }
         return try repair(installs: store.standaloneInstalls(), agentDatabase: agentDatabase,
-                          ensureNotRunning: BattleNet.ensureNotRunning)
+                          ensureNotRunning: BattleNet.ensureNotRunning, checkCancellation: checkCancellation)
     }
 
     @discardableResult
     static func repair(installs: [ProductInstall], agentDatabase: URL,
-                       ensureNotRunning: () throws -> Void) throws -> Int {
+                       ensureNotRunning: () throws -> Void, checkCancellation: () throws -> Void = {}) throws -> Int {
+        try checkCancellation()
         try ensureNotRunning()
         // Do not create Battle.net infrastructure on Macs without the Agent.
         let original = FileManager.default.fileExists(atPath: agentDatabase.path) ? try Data(contentsOf: agentDatabase) : nil
@@ -46,6 +48,7 @@ public enum BattleNetInstallMetadata {
             do { try ensureNotRunning() } catch { running = error; throw error }
         }
         for install in installs.sorted(by: { $0.uid < $1.uid }) {
+            try checkCancellation()
             guard install.platform == .macOS, let product = InstallableProduct.forProduct(install.productCode),
                   product.supportedPlatforms.contains(.macOS),
                   let build = install.buildConfig, build.count == 32, build.allSatisfy(\.isHexDigit),
@@ -63,7 +66,7 @@ public enum BattleNetInstallMetadata {
                 let record = encode(install, subfolder: product.flavorFolder ?? "")
                 try ensureStillNotRunning()
                 if GameCatalog.family(for: install.productCode) == .worldOfWarcraft,
-                   try prepareDataDirectory(root.appendingPathComponent("Data")) { added += 1 }
+                   try prepareDataDirectory(root.appendingPathComponent("Data"), checkCancellation: checkCancellation) { added += 1 }
                 if try create(record, at: root.appendingPathComponent(".product.db")) {
                     added += 1
                     Log.notice(.install, "battlenet_folder_record_repaired", nil, ["uid": install.uid, "path": root.path])
@@ -93,12 +96,14 @@ public enum BattleNetInstallMetadata {
                 registeredUIDs.insert(install.uid)
                 added += changes
             } catch {
+                if error is CancellationError { throw error }
                 if let running { throw running }
                 Log.warning(.install, "battlenet_metadata_repair_skipped", nil, ["uid": install.uid, "path": install.installPath,
                                                                                  "error": error])
             }
         }
         if let original, database != original {
+            try checkCancellation()
             try ensureNotRunning()
             // Abort if another writer changed the database during validation.
             guard try Data(contentsOf: agentDatabase) == original else {
@@ -154,11 +159,12 @@ public enum BattleNetInstallMetadata {
     /// at symlinks, other owners and deliberately restricted directories;
     /// unrelated files and files outside the CASC data tree stay alone.
     @discardableResult
-    static func prepareDataDirectory(_ directory: URL) throws -> Bool {
+    static func prepareDataDirectory(_ directory: URL, checkCancellation: () throws -> Void = {}) throws -> Bool {
         var pending = [directory]
         var changed = false
         let storage = directory.appendingPathComponent("data").standardizedFileURL
         while let next = pending.popLast() {
+            try checkCancellation()
             var info = stat()
             guard lstat(next.path, &info) == 0, info.st_uid == geteuid() else { continue }
             let mode = info.st_mode & 0o7777

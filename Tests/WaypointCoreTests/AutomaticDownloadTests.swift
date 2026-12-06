@@ -63,6 +63,34 @@ import Testing
         #expect(try store.files().isEmpty)
     }
 
+    @Test(arguments: [false, true])
+    func gameplayPausesManualAndScheduledWorkUntilExplicitResume(automatic: Bool) async throws {
+        let directory = try directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DownloadStore(directory: directory.appendingPathComponent("queue"))
+        let request = request(at: directory, kind: automatic ? .update : .install)
+        let (started, start) = AsyncStream<Void>.makeStream()
+        var starts = started.makeAsyncIterator()
+        var first: DownloadQueue? = DownloadQueue(store: store) { _, progress in
+            progress(UpdateProgress(completedBytes: 37, totalBytes: 100, completedFiles: 1, totalFiles: 2))
+            start.yield()
+            try await Task.sleep(for: .seconds(3600))
+        }
+        try first!.enqueue(request, automaticUpdate: automatic)
+        let run = Task { [queue = first!] in await queue.run(key: request.key) }
+        await starts.next()
+        first!.pauseForGameplay()
+        #expect(await run.value == .paused)
+        first = nil
+
+        let restored = DownloadQueue(store: store) { _, _ in }
+        let job = try #require(restored.jobs[request.key])
+        #expect(job.canResume && !job.isAutomaticUpdate)
+        #expect(job.isTakenOverFromSchedule == automatic)
+        #expect(job.progress?.completedBytes == 37)
+        #expect(await restored.run(key: request.key) == .completed)
+    }
+
     @Test func userPauseTakesOwnershipWithoutLosingProgress() async throws {
         let directory = try directory()
         defer { try? FileManager.default.removeItem(at: directory) }

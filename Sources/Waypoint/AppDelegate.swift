@@ -5,7 +5,7 @@ import WaypointCore
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
     let model = AppModel()
-    let appUpdater = AppUpdater()
+    lazy var appUpdater = AppUpdater(playing: model.backgroundWorkSuspended)
     let backgroundServices = BackgroundServices()
     private var libraryWindow: NSWindow?
     private var settingsWindow: NSWindow?
