@@ -1762,7 +1762,7 @@ final class AppModel {
                     return
                 }
                 let launchedAt = Date()
-                let pid = try GameLauncher.launch(plan, token: token, gameName: game.displayName)
+                let pid = try await GameLauncher.launch(plan, token: token, gameName: game.displayName)
                 if isHearthstone {
                     if hearthstoneSignInFailure != nil { hearthstoneSignInFailure = nil }
                     observeHearthstoneLogin(pid: pid, game: game, plan: plan, launchedAt: launchedAt, signIn: signIn,

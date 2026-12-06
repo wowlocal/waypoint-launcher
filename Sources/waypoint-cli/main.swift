@@ -47,7 +47,8 @@ case "plan":
         let plan = try GameLauncher.plan(for: game)
         print("executable: \(plan.executable.path)")
         print("arguments:  \(plan.arguments.joined(separator: " "))")
-        print("cwd:        \(plan.workingDirectory.path)")
+        if let app = plan.applicationToOpen { print("application: \(app.path)") }
+        else { print("cwd:        \(plan.workingDirectory.path)") }
         print("prefs:      net.battle \"Launch Options/\(plan.codename)/{WEB_TOKEN,REGION=\(plan.region.launchOptionValue)\(plan.locale.map { ",LOCALE=\($0)" } ?? "")}\"")
         print("login:      \(BattleNetLogin.url(codename: plan.codename, region: plan.region))")
     } catch {
@@ -83,7 +84,7 @@ case "logs":
     await logs(Array(args.dropFirst()))
 
 case "launch":
-    launch(Array(args.dropFirst()))
+    await launch(Array(args.dropFirst()))
 
 case "repair-install-metadata":
     do { print("Restored \(try BattleNetInstallMetadata.repair()) metadata records") }

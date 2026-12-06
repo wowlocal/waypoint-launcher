@@ -55,7 +55,7 @@ private struct HearthstoneLoginReplay {
                                           folder.appendingPathComponent("Login.log").path, processLifetime],
                               workingDirectory: root, codename: "WTCG", region: region, locale: nil)
         let launchedAt = Date()
-        let pid = try GameLauncher.launch(plan, token: token, gameName: "Hearthstone Replay", options: options)
+        let pid = try await GameLauncher.launch(plan, token: token, gameName: "Hearthstone Replay", options: options)
         #expect(options.matchesHandoff(token: token, region: region))
         if let anotherToken { try options.write(token: anotherToken.value, region: region, locale: nil) }
         return await HearthstoneLogin.check(pid: pid, in: root, launchedAt: launchedAt, options: options,

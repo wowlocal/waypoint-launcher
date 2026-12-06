@@ -24,6 +24,17 @@ private func catalogFixture(_ name: String) throws -> Data {
     #expect(product.launchArguments == ["-launcherlogin"])
     #expect(product.languages.contains("ruRU"))
     #expect(product.supportedPlatforms == [.macOS])
+
+    // A real executable lets Bundle resolve the discovered Forever app as it does on Play.
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let app = root.appendingPathComponent(product.appPath)
+    try makeFakeApp(at: app, executable: "World of Warcraft")
+    let game = Game(install: product.install(at: root, region: .eu, language: "enUS", tagString: "OSX enUS"), family: .worldOfWarcraft,
+                    displayName: product.displayName, appURL: app, architectures: [.arm64])
+    let plan = try GameLauncher.nativePlan(for: game, product: product, region: nil)
+    #expect(plan.applicationToOpen == app)
+    #expect(plan.arguments == ["-launcherlogin", "-uid", "wowf"])
 }
 
 @Test func catalogDiscoversUnlistedFutureVersionsWithoutCodeChanges() throws {
