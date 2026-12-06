@@ -48,6 +48,8 @@ import Testing
         await starts.next()
         try await first!.pauseAll()
         #expect(await run.value == .paused)
+        // Starting a game during a scheduled pause must preserve the next window.
+        first!.pauseForGameplay()
         #expect(first!.jobs[request.key]?.isAutomaticUpdate == true)
         let saved = try store.read(store.file(for: request.key))
         #expect(saved.automaticUpdate == true)
@@ -56,6 +58,8 @@ import Testing
 
         let second = DownloadQueue(store: store) { _, _ in }
         let restored = try #require(second.jobs[request.key])
+        second.pauseForGameplay()
+        #expect(try store.read(store.file(for: request.key)).automaticUpdate == true)
         #expect(restored.isAutomaticUpdate)
         #expect(restored.state == .paused)
         #expect(restored.progress == saved.progress)

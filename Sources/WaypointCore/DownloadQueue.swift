@@ -18,7 +18,7 @@ public final class DownloadQueue {
 
     /// No network work on restore. Every interrupted job returns paused and
     /// keeps its last progress; Resume replans against verified data on disk.
-    public func restoreAvailableJobs(duringGameplay: Bool = false) {
+    public func restoreAvailableJobs() {
         restoreErrors = []
         do {
             for file in try store.files() {
@@ -30,9 +30,7 @@ public final class DownloadQueue {
                     // have completed or checkpointed while we were claiming it.
                     guard FileManager.default.fileExists(atPath: file.path) else { continue }
                     let latest = try store.read(file)
-                    let job = makeJob(latest, lease: lease, restoring: true)
-                    if duringGameplay { job.pauseForGameplay() }
-                    jobs[latest.request.key] = job
+                    jobs[latest.request.key] = makeJob(latest, lease: lease, restoring: true)
                     Log.notice(.cdn, "job_restored", nil, ["uid": latest.request.key])
                 } catch DownloadStoreError.inUse {
                     continue

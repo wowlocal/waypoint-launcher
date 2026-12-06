@@ -52,6 +52,7 @@ final class AppUpdater: NSObject {
     private var playing: Bool
     private var deferredCheck = false
     private var backgroundReturn = false
+    private var deferredReturn = false
 
     init(playing: Bool) {
         self.playing = playing
@@ -74,13 +75,17 @@ final class AppUpdater: NSObject {
     func gameplayChanged(_ playing: Bool) {
         self.playing = playing
         if playing {
-            if backgroundReturn {
-                returnTask?.cancel()
-                returnTask = nil
+            if backgroundReturn, let returnTask {
+                deferredReturn = true
+                returnTask.cancel()
+                self.returnTask = nil
             }
         } else {
             runDeferredCheck()
-            if running == .tip, !receivesTips { returnToRelease(asked: false) }
+            if deferredReturn {
+                deferredReturn = false
+                returnToRelease(asked: false)
+            }
         }
     }
 
@@ -96,6 +101,7 @@ final class AppUpdater: NSObject {
     func setReceivesTips(_ on: Bool) {
         guard on != receivesTips else { return }
         receivesTips = on
+        deferredReturn = false
         ReleaseChannel.setReceivesTips(on, running: running)
         Log.notice(.selfUpdate, "channel_changed", nil, ["tips": on, "running": running.rawValue])
         returnTask?.cancel()
@@ -134,7 +140,11 @@ final class AppUpdater: NSObject {
     /// Sparkle takes care of it as a normal update instead. `asked`: the
     /// person just turned tips off, so say what goes wrong.
     private func returnToRelease(asked: Bool) {
-        guard asked || !playing, returnTask == nil, stagedReturn == nil else { return }
+        guard returnTask == nil, stagedReturn == nil else { return }
+        if !asked, playing {
+            deferredReturn = true
+            return
+        }
         if sparkleStaged {
             // Sparkle's update installs first; the next launch goes back.
             if asked { show("Waypoint goes back to releases after the waiting update installs.", clearAfter: 8) }

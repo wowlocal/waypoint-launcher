@@ -600,7 +600,7 @@ final class AppModel {
     /// process list read with them, or nil to read it now.
     private func show(_ found: [Game], processes: [(pid: pid_t, path: String)]?) {
         scansShown += 1
-        downloadQueue.restoreAvailableJobs(duringGameplay: backgroundWorkSuspended)
+        downloadQueue.restoreAvailableJobs()
         // Battle.net's records outlive a game whose files are gone (moved to
         // the Trash, or uninstalled here): only what's on disk is listed.
         discoveredGames = found.filter(\.isInstalled)
@@ -1058,7 +1058,7 @@ final class AppModel {
     /// as that check's follow-up pass instead.
     @discardableResult
     func checkForUpdates(force: Bool = false, announces: Bool = true) async -> Bool {
-        if !Task.isCancelled, backgroundWorkSuspended, force, let cancelled = stoppingBackgroundCheck {
+        if !Task.isCancelled, force, let cancelled = stoppingBackgroundCheck {
             await cancelled.value
         }
         // Do not consume the throttle on startup before external drives are read.

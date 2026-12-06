@@ -144,6 +144,7 @@ public final class DownloadJob {
     /// Gameplay takes scheduled work out of the scheduler until the person
     /// resumes it. A checkpoint write failure must still stop the transfer.
     func pauseForGameplay() {
+        guard canPause else { return }
         if isAutomaticUpdate, let checkpoint {
             checkpoint.record.automaticUpdate = false
             checkpointIfNeeded(force: true)
