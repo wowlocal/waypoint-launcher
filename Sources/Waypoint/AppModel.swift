@@ -321,7 +321,7 @@ final class AppModel {
     /// Another repair was asked for meanwhile; it runs when this one ends.
     @ObservationIgnored private var repairsMetadataAgain = false
     /// Waits for Battle.net to quit, then repairs.
-    @ObservationIgnored private var metadataRepairRetry: Task<Void, Never>?
+    @ObservationIgnored private var metadataRepairRetry: BattleNet.ExitWait?
     /// How many times the games (`show`) and which of them run
     /// (`refreshRunning`) have been set. What a scan read off the main thread
     /// isn't shown if the same was set meanwhile: that came from a read on
@@ -460,7 +460,7 @@ final class AppModel {
     /// Run inline, that held up every return to Waypoint. One repair runs at
     /// a time; a request made meanwhile runs when it ends.
     private func repairInstallMetadata() {
-        guard !backgroundWorkSuspended else { return }
+        guard metadataRepairRetry == nil, !backgroundWorkSuspended else { return }
         guard metadataRepair == nil else {
             repairsMetadataAgain = true
             return
@@ -491,14 +491,12 @@ final class AppModel {
     private func metadataRepairEnded(_ repaired: Int?) {
         metadataRepair = nil
         guard !backgroundWorkSuspended else { repairsMetadataAgain = false; return }
-        if repairsMetadataAgain {
+        if repaired == nil {
+            repairsMetadataAgain = false
+            repairWhenBattleNetQuits()
+        } else if repairsMetadataAgain {
             repairsMetadataAgain = false
             repairInstallMetadata()
-        } else if repaired == nil {
-            repairWhenBattleNetQuits()
-        } else {
-            metadataRepairRetry?.cancel()
-            metadataRepairRetry = nil
         }
         // The scan reads the records a repair adds.
         if let repaired, repaired > 0 { rescan() }
@@ -508,15 +506,10 @@ final class AppModel {
     /// its background Agent too; never race its database writer.
     private func repairWhenBattleNetQuits() {
         guard metadataRepairRetry == nil else { return }
-        metadataRepairRetry = Task { [weak self] in
-            while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(5)) } catch { return }
-                guard await Task.detached(priority: .utility, operation: { BattleNet.running().isEmpty }).value else { continue }
-                guard let self, !Task.isCancelled else { return }
-                self.metadataRepairRetry = nil
-                self.reload()
-                return
-            }
+        metadataRepairRetry = BattleNet.ExitWait { [weak self] in
+            guard let self else { return }
+            self.metadataRepairRetry = nil
+            self.reload()
         }
     }
 

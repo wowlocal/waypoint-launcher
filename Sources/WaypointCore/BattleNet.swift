@@ -30,6 +30,68 @@ public enum BattleNet {
         Set(processes.compactMap { kind(ofExecutable: $0.path) })
     }
 
+    /// One live blocker is enough to defer a repair. On its exit, take a fresh
+    /// snapshot so an Agent or helper started in the meantime is included.
+    @MainActor
+    public final class ExitWait {
+        private let firstBlocker: @Sendable () -> pid_t?
+        private let stillBlocks: @Sendable (pid_t) -> Bool
+        private var whenClear: (() -> Void)?
+        private var source: (any DispatchSourceProcess)?
+
+        public convenience init(whenClear: @escaping () -> Void) {
+            self.init(firstBlocker: {
+                RunningProcesses.executables().first { BattleNet.kind(ofExecutable: $0.path) != nil }?.pid
+            }, stillBlocks: { pid in
+                RunningProcesses.executablePath(of: pid).flatMap(BattleNet.kind(ofExecutable:)) != nil
+            }, whenClear: whenClear)
+        }
+
+        init(firstBlocker: @escaping @Sendable () -> pid_t?, stillBlocks: @escaping @Sendable (pid_t) -> Bool,
+             whenClear: @escaping () -> Void) {
+            self.firstBlocker = firstBlocker
+            self.stillBlocks = stillBlocks
+            self.whenClear = whenClear
+            recheck()
+        }
+
+        public func cancel() {
+            whenClear = nil
+            source?.cancel()
+            source = nil
+        }
+
+        private func recheck() {
+            source?.cancel()
+            source = nil
+            Task { [weak self, firstBlocker] in
+                guard self?.whenClear != nil else { return }
+                let pid = await Task.detached(priority: .utility, operation: firstBlocker).value
+                guard let self, let whenClear else { return }
+                guard let pid else {
+                    cancel()
+                    whenClear()
+                    return
+                }
+                let watch = DispatchSource.makeProcessSource(identifier: pid, eventMask: [.exit, .exec], queue: .main)
+                let changed: @Sendable () -> Void = { [weak self, weak watch] in
+                    MainActor.assumeIsolated {
+                        guard let self, let watch, self.source === watch else { return }
+                        self.recheck()
+                    }
+                }
+                // The original PID can exit or be reused between the snapshot
+                // and registration. Check its executable once the watch is armed.
+                watch.setRegistrationHandler { [stillBlocks] in
+                    if !stillBlocks(pid) { changed() }
+                }
+                watch.setEventHandler(handler: changed)
+                source = watch
+                watch.activate()
+            }
+        }
+    }
+
     /// Throws while Battle.net or its Agent is running.
     public static func ensureNotRunning() throws {
         let running = running()
