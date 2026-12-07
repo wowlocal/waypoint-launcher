@@ -123,6 +123,10 @@ func launch(_ args: [String]) async {
         guard let stored = try options.storedToken(), let token = LoginToken(stored) else {
             fail("no saved sign-in for \(plan.codename); sign in once in Waypoint (or Battle.net)")
         }
+        if plan.codename == "WoW", let launcher = UserDefaults(suiteName: "dev.waypoint.launcher"),
+           WoWLoginState.load(from: launcher).recovery.nextPlay(cached: token, region: plan.region) != .useCached(token) {
+            fail("WoW needs a fresh sign-in. Open Waypoint and choose Sign In and Play.")
+        }
         // The license that went out with this token, if it's still right.
         plan.keepsStoredGameAccount = true
         Log.info(.auth, "token", nil, ["source": "stored", "codename": plan.codename, "via": "cli"])

@@ -183,6 +183,11 @@ final class AppModel {
         didSet { if oldValue != hearthstoneLoginRecovery { hearthstoneLoginRecovery.save() } }
     }
     private var hearthstoneSignInFailure: (uid: String, pid: pid_t)?
+    private var wowLoginState = WoWLoginState.load() {
+        didSet { if oldValue != wowLoginState { wowLoginState.save() } }
+    }
+    @ObservationIgnored private var wowLogCaptures: [String: (pid: pid_t, owner: String, task: Task<Void, Never>)] = [:]
+    @ObservationIgnored private var wowResultCheck: Task<Void, Never>?
     private var wowAccountStore = WoWAccountStore.load() {
         didSet { wowAccountStore.save() }
     }
@@ -1814,10 +1819,25 @@ final class AppModel {
                     return
                 }
             }
+            let monitorsWoW = !plan.isWindows && plan.codename == "WoW"
+            if monitorsWoW {
+                // A quick relaunch must consume the previous client's final log
+                // before replacing its shared preferences or truncating its log.
+                for (uid, capture) in wowLogCaptures where uid == game.id || RunningProcesses.executablePath(of: capture.pid) == nil {
+                    await capture.task.value
+                }
+                finishExitedWoWLogins()
+                while let check = wowResultCheck { await check.value }
+                guard !isPreparingToQuit, !Task.isCancelled else { phases[game.id] = .idle; return }
+            }
             let cached = forceSignIn ? nil : account.flatMap { tokenVault.token(account: $0.id, codename: plan.codename) }
-            let choice: HearthstoneLoginRecovery.Play = isHearthstone
-                ? hearthstoneLoginRecovery.nextPlay(cached: cached, region: plan.region)
-                : cached.map(HearthstoneLoginRecovery.Play.useCached) ?? .signIn(replacing: nil)
+            let recovery = isHearthstone ? hearthstoneLoginRecovery : (monitorsWoW ? wowLoginState.recovery : nil)
+            let next = recovery?.nextPlay(cached: cached, region: plan.region)
+                ?? cached.map(GameLoginRecovery.Play.useCached) ?? .signIn(replacing: nil)
+            // If a fresh WoW sign-in was itself rejected, ordinary Play opens
+            // the interactive form so saved credentials can't repeat that loop.
+            let interactive = monitorsWoW && next == .signInAgain
+            let choice: GameLoginRecovery.Play = interactive ? .signIn(replacing: cached) : next
             let signIn: LaunchSignIn
             let rejected: LoginToken?
             let usedCache: Bool
@@ -1836,17 +1856,20 @@ final class AppModel {
                 let reauthenticate = forceSignIn || replacing != nil
                 guard let fresh = await signInForLaunch(plan, game: game, account: account,
                                                         activate: accountID == nil, forceSignIn: reauthenticate,
-                                                        requireSameAccount: isHearthstone && reauthenticate) else {
+                                                        requireSameAccount: (isHearthstone || monitorsWoW) && reauthenticate, interactive: interactive) else {
                     if phases[game.id] == .signingIn {
                         Log.notice(.auth, "sign_in_cancelled", nil, ["uid": game.id])
                         phases[game.id] = .idle
                     }
                     return
                 }
-                if fresh.token == replacing {
+                if isHearthstone, fresh.token == replacing {
                     hearthstoneLoginRecovery.reject(fresh.token, region: plan.region, needsManualSignIn: true)
                     phases[game.id] = .failed(hearthstoneSignInHint(for: account))
                     return
+                }
+                if monitorsWoW, reauthenticate, fresh.saved {
+                    wowLoginState.reauthenticated(fresh.token, region: plan.region)
                 }
                 signIn = fresh
             }
@@ -1876,7 +1899,9 @@ final class AppModel {
                 }
                 let launchedAt = Date()
                 let pid = try await GameLauncher.launch(plan, token: token, gameName: game.displayName)
-                if isHearthstone {
+                if monitorsWoW, signIn.saved {
+                    observeWoWLogin(pid: pid, game: game, plan: plan, token: token, usedCache: usedCache)
+                } else if isHearthstone {
                     if hearthstoneSignInFailure != nil { hearthstoneSignInFailure = nil }
                     observeHearthstoneLogin(pid: pid, game: game, plan: plan, launchedAt: launchedAt, signIn: signIn,
                                             usedCache: usedCache, replacing: rejected, otherLauncherAtHandoff: otherLauncher)
@@ -1959,6 +1984,59 @@ final class AppModel {
             self.hearthstoneLoginRecovery.record(observation, for: token, region: plan.region, usedCache: usedCache,
                                                  saved: signIn.saved, replacing: rejected)
             if observation.permitsRecovery { self.hearthstoneSignInFailure = (game.id, pid) }
+        }
+    }
+
+    func needsWoWSignIn(for game: Game) -> Bool {
+        guard isNativeWoW(game), let account = activeAccount else { return false }
+        let region = regionOverride ?? game.install.region.flatMap(Region.init(rawValue:)) ?? .us
+        return wowLoginState.recovery.hasRejection(owner: account.id, region: region)
+    }
+
+    private func cancelWoWLogCaptures(owner: String) {
+        for (uid, capture) in wowLogCaptures where capture.owner == owner {
+            capture.task.cancel()
+            wowLogCaptures[uid] = nil
+        }
+    }
+
+    private func observeWoWLogin(pid: pid_t, game: Game, plan: LaunchPlan, token: LoginToken, usedCache: Bool) {
+        let uid = game.id
+        wowLogCaptures[uid]?.task.cancel()
+        wowLoginState.attempts[uid] = nil
+        let task = Task {
+            let capture = await WoWLoginAttempt.capture(pid: pid, in: plan.workingDirectory,
+                                                        token: token, region: plan.region, usedCache: usedCache)
+            guard !Task.isCancelled else { return }
+            wowLogCaptures[uid] = nil
+            Log.info(.auth, "wow_login_log", nil, ["uid": uid, "pid": pid, "verified_writer": capture != nil])
+            guard let capture, accountList[capture.owner] != nil else { return }
+            wowLoginState.attempts[uid] = capture
+            finishExitedWoWLogins()
+        }
+        wowLogCaptures[uid] = (pid, token.accountID, task)
+    }
+
+    /// The game flushes Connection.log on exit. A saved receipt also covers
+    /// quitting and reopening Waypoint while the game is still running.
+    private func finishExitedWoWLogins() {
+        guard wowResultCheck == nil else { return }
+        let exited = wowLoginState.attempts.filter { !$0.value.isRunning }
+        guard !exited.isEmpty else { return }
+        wowResultCheck = Task {
+            for (uid, attempt) in exited {
+                let rejected = await Task.detached(priority: .utility) {
+                    attempt.rejectedToken(options: LaunchOptions(gameKey: "WoW"))
+                }.value
+                guard wowLoginState.attempts[uid] == attempt else { continue }
+                if let rejected, accountList[attempt.owner] != nil {
+                    wowLoginState.recovery.reject(rejected, region: attempt.region, needsManualSignIn: !attempt.usedCache)
+                    Log.notice(.auth, "wow_sign_in_required", nil, ["uid": uid, "region": attempt.region.rawValue])
+                }
+                wowLoginState.attempts[uid] = nil
+            }
+            wowResultCheck = nil
+            finishExitedWoWLogins()
         }
     }
 
@@ -2138,6 +2216,7 @@ final class AppModel {
         }
         Log.info(.auth, "token", nil, ["source": "login_window", "codename": target.codename])
         let saved = await adoptFromLoginWindow(token, codename: target.codename, session: session)
+        if saved, target.codename == "WoW" { wowLoginState.reauthenticated(token, region: target.region) }
         if let replacing, token.accountID == replacing {
             if saved {
                 do {
@@ -2166,6 +2245,8 @@ final class AppModel {
         }
         autoLoginStates.removeValue(forKey: account.id)
         wowAccountStore.remove(owner: account.id)
+        cancelWoWLogCaptures(owner: account.id)
+        wowLoginState.remove(owner: account.id)
         hearthstoneLoginRecovery.remove(owner: account.id)
         accountList.remove(account.id)
         tokenVault.removeAll(account: account.id)
@@ -2266,6 +2347,10 @@ final class AppModel {
         var saved = true
         do {
             try tokenVault.save(token, codename: codename)
+            if codename == "WoW" {
+                cancelWoWLogCaptures(owner: id)
+                wowLoginState.savedReplacement(token)
+            }
         } catch {
             saved = false
             Log.warning(.auth, "token_save_failed", nil, ["error": error])
@@ -2303,7 +2388,7 @@ final class AppModel {
     /// Gets a token when Play can't use a saved one. A forced sign-in uses a
     /// fresh web session and skips the WoW ticket exchange.
     private func signInForLaunch(_ plan: LaunchPlan, game: Game, account: Account?, activate: Bool,
-                                 forceSignIn: Bool, requireSameAccount: Bool) async -> LaunchSignIn? {
+                                 forceSignIn: Bool, requireSameAccount: Bool, interactive: Bool = false) async -> LaunchSignIn? {
         let gameName = game.displayName
         // Only where the token came from is logged, never the token.
         let url = BattleNetLogin.url(codename: plan.codename, region: plan.region)
@@ -2326,7 +2411,7 @@ final class AppModel {
         // Cancelled meanwhile: nobody is waiting for a login window.
         guard !Task.isCancelled else { return nil }
 
-        if let account, var state = autoLoginStates[account.id], state.begin() {
+        if !interactive, let account, var state = autoLoginStates[account.id], state.begin() {
             autoLoginStates[account.id] = state // Persist before reading/submitting the password.
             let session = forceSignIn ? WebSessionID.fresh() : account.session
             let result: CredentialTokenFetcher.Result
@@ -2451,6 +2536,7 @@ final class AppModel {
     /// `processes`: the list from `RunningProcesses.executables()` to go by;
     /// nil reads it now.
     private func refreshRunning(processes: [(pid: pid_t, path: String)]? = nil) {
+        finishExitedWoWLogins()
         runningShown += 1
         // One read of the process list serves every game. Launch Services
         // knows the running apps too, but telling where each one is costs a

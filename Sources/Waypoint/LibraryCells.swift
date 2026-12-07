@@ -9,6 +9,7 @@ struct GameRowState {
     var phase: AppModel.Phase
     var isRunning: Bool
     var showsSignInFailure = false
+    var needsWoWSignIn = false
     var update: UpdateCheck?
     var canPlay: Bool
     var canUpdate: Bool
@@ -28,6 +29,7 @@ extension GameRowState {
     @MainActor init(_ game: Game, model: AppModel) {
         self.init(game: game, phase: model.phase(of: game), isRunning: model.isRunning(game),
                   showsSignInFailure: model.showsHearthstoneSignInFailure(for: game),
+                  needsWoWSignIn: model.needsWoWSignIn(for: game),
                   update: model.availableUpdate(for: game), canPlay: model.canPlay(game),
                   canUpdate: model.canUpdate(game), showsEdition: game.install.productCode == "hero" &&
                     (WindowsHeroes.isAvailable || model.heroesEdition(.windows) != nil),
@@ -276,7 +278,8 @@ final class GameCell: NSView {
             case .idle, .failed:
                 let updates = state.update != nil && GameUpdate.canUpdate(game.install) && !game.isOffline
                 let retry = state.download.canResume
-                let title = retry ? "Resume" : (updates ? "Update" : "Play")
+                let play = state.needsWoWSignIn ? "Sign In and Play…" : "Play"
+                let title = retry ? "Resume" : (updates ? "Update" : play)
                 if button.title != title { button.title = title }
                 // An update is the one thing in the list asking for attention.
                 button.bezelColor = updates && !retry ? .controlAccentColor : nil

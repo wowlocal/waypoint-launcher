@@ -1,4 +1,3 @@
-import CryptoKit
 import Darwin
 import Foundation
 
@@ -98,80 +97,22 @@ public enum HearthstoneLogin {
     /// The timestamp in the directory name is only precise to a second.
     /// Use the game's own open descriptor and verify the inode we open.
     private static func openLog(pid: pid_t, in logs: URL, launchedAt: Date) -> FileHandle? {
-        var descriptors = [proc_fdinfo](repeating: proc_fdinfo(), count: 512)
-        let size = descriptors.withUnsafeMutableBytes {
-            proc_pidinfo(pid, PROC_PIDLISTFDS, 0, $0.baseAddress, Int32($0.count))
-        }
-        guard size > 0 else { return nil }
-        for descriptor in descriptors.prefix(Int(size) / MemoryLayout<proc_fdinfo>.stride)
-            where descriptor.proc_fdtype == PROX_FDTYPE_VNODE {
-            var info = vnode_fdinfowithpath()
-            let length = Int32(MemoryLayout.size(ofValue: info))
-            guard proc_pidfdinfo(pid, descriptor.proc_fd, PROC_PIDFDVNODEPATHINFO, &info, length) == length,
-                  info.pfi.fi_openflags & UInt32(FWRITE) != 0 else { continue }
-            let node = info.pvip.vip_vi.vi_stat
+        ProcessLog.openWriter(pid: pid) { path, node in
             let created = TimeInterval(node.vst_birthtime) + TimeInterval(node.vst_birthtimensec) / 1_000_000_000
-            // Some volumes store creation dates to whole seconds. The client
-            // must still have this file open for writing.
             let sameSecondOnCoarseVolume = node.vst_birthtimensec == 0
                 && node.vst_birthtime == Int64(launchedAt.timeIntervalSince1970)
-            guard created >= launchedAt.timeIntervalSince1970 || sameSecondOnCoarseVolume else { continue }
-            let path = withUnsafeBytes(of: &info.pvip.vip_path) {
-                String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self)
-            }
-            guard path.hasSuffix("/Login.log") else { continue }
-            let url = URL(fileURLWithPath: path)
-            let folder = url.deletingLastPathComponent()
-            guard folder.lastPathComponent.hasPrefix("Hearthstone_"),
-                  folder.deletingLastPathComponent().resolvingSymlinksInPath().path == logs.path else { continue }
-            let file = open(path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)
-            guard file >= 0 else { continue }
-            var metadata = stat()
-            if fstat(file, &metadata) == 0, metadata.st_mode & S_IFMT == S_IFREG,
-               metadata.st_ino == node.vst_ino, UInt32(bitPattern: metadata.st_dev) == node.vst_dev {
-                return FileHandle(fileDescriptor: file, closeOnDealloc: true)
-            }
-            close(file)
+            guard created >= launchedAt.timeIntervalSince1970 || sameSecondOnCoarseVolume,
+                  path.hasSuffix("/Login.log") else { return false }
+            let folder = URL(fileURLWithPath: path).deletingLastPathComponent()
+            return folder.lastPathComponent.hasPrefix("Hearthstone_")
+                && folder.deletingLastPathComponent().resolvingSymlinksInPath().path == logs.path
         }
-        return nil
     }
 }
 
-/// Remembers a rejected Hearthstone handoff per account and play region.
-/// Only a hash of the exact token is stored outside the vault.
-public struct HearthstoneLoginRecovery: Codable, Equatable {
-    enum Action: Equatable {
-        case refresh, signInAgain
-    }
+public typealias HearthstoneLoginRecovery = GameLoginRecovery
 
-    public enum Play: Equatable {
-        case useCached(LoginToken)
-        case signIn(replacing: LoginToken?)
-        case signInAgain
-    }
-
-    private struct Rejection: Codable, Equatable {
-        var fingerprint: Data
-        var needsManualSignIn: Bool
-    }
-
-    private var rejections: [String: [Region: Rejection]] = [:]
-
-    public func nextPlay(cached: LoginToken?, region: Region) -> Play {
-        guard let cached else { return .signIn(replacing: nil) }
-        switch action(for: cached, region: region) {
-        case .refresh: return .signIn(replacing: cached)
-        case .signInAgain: return .signInAgain
-        case nil: return .useCached(cached)
-        }
-    }
-
-    func action(for token: LoginToken, region: Region) -> Action? {
-        guard let rejection = rejections[token.accountID]?[region],
-              rejection.fingerprint == Self.fingerprint(token) else { return nil }
-        return rejection.needsManualSignIn ? .signInAgain : .refresh
-    }
-
+extension GameLoginRecovery {
     public mutating func record(_ observation: HearthstoneLogin.Observation, for token: LoginToken,
                                 region: Region, usedCache: Bool, saved: Bool, replacing rejected: LoginToken?) {
         guard observation.isAttributable else { return }
@@ -180,48 +121,5 @@ public struct HearthstoneLoginRecovery: Codable, Equatable {
         } else if observation.permitsRecovery {
             recordRejection(of: token, region: region, usedCache: usedCache, saved: saved, replacing: rejected)
         }
-    }
-
-    public mutating func reject(_ token: LoginToken, region: Region, needsManualSignIn: Bool) {
-        rejections[token.accountID, default: [:]][region] = Rejection(
-            fingerprint: Self.fingerprint(token), needsManualSignIn: needsManualSignIn)
-    }
-
-    mutating func recordRejection(of token: LoginToken, region: Region, usedCache: Bool, saved: Bool,
-                                  replacing rejected: LoginToken?) {
-        if saved {
-            reject(token, region: region, needsManualSignIn: !usedCache)
-        } else if let rejected, action(for: rejected, region: region) == .refresh {
-            // The next Play may still find the old token if Keychain couldn't
-            // save its replacement. One failed refresh is enough.
-            reject(rejected, region: region, needsManualSignIn: true)
-        }
-    }
-
-    mutating func clear(for token: LoginToken, region: Region) {
-        guard action(for: token, region: region) != nil else { return }
-        rejections[token.accountID]?[region] = nil
-        if rejections[token.accountID]?.isEmpty == true { remove(owner: token.accountID) }
-    }
-
-    public mutating func remove(owner: String) {
-        rejections.removeValue(forKey: owner)
-    }
-
-    private static func fingerprint(_ token: LoginToken) -> Data {
-        Data(SHA256.hash(data: Data(token.value.utf8)))
-    }
-
-    // The earlier test build wrote markers without checking the handoff.
-    private static let defaultsKey = "verifiedHearthstoneLoginRecovery"
-
-    public static func load(from defaults: UserDefaults = .standard) -> Self {
-        guard let data = defaults.data(forKey: defaultsKey),
-              let store = try? JSONDecoder().decode(Self.self, from: data) else { return Self() }
-        return store
-    }
-
-    public func save(to defaults: UserDefaults = .standard) {
-        defaults.set(try? JSONEncoder().encode(self), forKey: Self.defaultsKey)
     }
 }

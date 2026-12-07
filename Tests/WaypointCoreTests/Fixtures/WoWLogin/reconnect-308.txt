@@ -1,0 +1,24 @@
+12/7 11:32:03.457  [N][Connection] Client connection initialized
+12/7 11:32:13.326  [N][Connection] [redacted] services startup requested hasFrontInterface="false" hasBackInterface="false"
+12/7 11:32:16.539  [N][Connection] Glue login started loginType="(enum)1" launcherPortal="[redacted]" loginPortal="[redacted]"
+12/7 11:32:16.539  [N][Connection] Glue login state reset requested
+12/7 11:32:16.539  [N][Connection] [redacted] login session initialization requested
+12/7 11:32:16.539  [N][Connection] [redacted] logon requested host="[redacted]" port="1119"
+12/7 11:32:16.618  [N][Connection] [redacted] login waiting for server response
+12/7 11:32:16.618  [N][Connection] Launcher login missing game account launch option
+12/7 11:32:16.887  [N][Connection] [redacted] login waiting for server response
+12/7 11:32:16.970  [N][Connection] [redacted] logon queue update received position="1" estimatedQueueExitTime="1796632337"
+12/7 11:32:16.970  [N][Connection] [redacted] logon response received result="ERROR_OK (0)"
+12/7 11:32:17.286  [N][Connection] [redacted] external challenge received usedSSO="true" hasPayload="true"
+12/7 11:32:17.286  [N][Connection] Fatal login error received result=" (308)"
+12/7 11:32:17.286  [N][Connection] [redacted] front disconnect deferred
+12/7 11:32:17.286  [N][Connection] [redacted] front disconnecting connectionId="1"
+12/7 11:32:17.286  [N][Connection] [redacted] authentication server disconnect started
+12/7 11:32:17.370  [N][Connection] [redacted] front disconnected connectionId="1" reason="[redacted] (1016)"
+12/7 11:32:17.370  [N][Connection] [redacted] authentication server disconnected
+12/7 11:32:17.370  [N][Connection] [redacted] login session destroy requested isInitialized="true"
+12/7 11:32:42.236  [N][Connection] Login error state cleared from glue script
+12/7 11:32:43.316  [N][Connection] [redacted] login session destroy requested isInitialized="false"
+12/7 11:32:43.362  [N][Connection] [redacted] services shutdown requested
+12/7 11:32:44.172  [N][Connection] Client connection destroyed
+12/7 11:32:44.172  [N][Connection] Disconnect requested reason="(enum)13"
