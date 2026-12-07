@@ -109,7 +109,12 @@ public final class DownloadJob {
                 // Finishing an already-started commit wins over a late pause.
                 result = .completed
             } catch {
-                if Task.isCancelled, state == .pausing, NetworkRetry.isCancellation(error) {
+                if case UpdateError.gameRunning = error, let request,
+                   GameCatalog.family(for: request.install.productCode) == .worldOfWarcraft {
+                    if isAutomaticUpdate { checkpoint?.record.automaticUpdate = false }
+                    result = .paused
+                    Log.notice(category, "paused_for_game", nil, ["uid": uid])
+                } else if Task.isCancelled, state == .pausing, NetworkRetry.isCancellation(error) {
                     result = .paused
                     Log.notice(category, "paused", nil, ["uid": uid])
                 } else {
@@ -143,7 +148,7 @@ public final class DownloadJob {
 
     /// Gameplay takes scheduled work out of the scheduler until the person
     /// resumes it. A checkpoint write failure must still stop the transfer.
-    func pauseForGameplay() {
+    public func pauseForGameplay() {
         guard canPause else { return }
         if isAutomaticUpdate, let checkpoint {
             checkpoint.record.automaticUpdate = false
@@ -184,7 +189,13 @@ public final class DownloadJob {
 
     /// What a resumed download starts from: checking files isn't progress
     /// it keeps (verifying begins again), so only downloading is saved.
-    private var savedProgress: UpdateProgress? { progress?.isChecking == true ? nil : progress }
+    private var savedProgress: UpdateProgress? {
+        guard let value = progress, !value.isChecking else { return nil }
+        // Older versions can still restore this job. Applying counts local
+        // copies, so never serialize that transient stage as download progress.
+        if value.stage == .applying { return checkpoint?.record.progress }
+        return value
+    }
 
     private var failureMessage: String? {
         if case .failed(let message) = state { return message }

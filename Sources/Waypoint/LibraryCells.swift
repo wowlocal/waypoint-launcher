@@ -10,6 +10,7 @@ struct GameRowState {
     var isRunning: Bool
     var showsSignInFailure = false
     var needsWoWSignIn = false
+    var needsStorageRecovery = false
     var update: UpdateCheck?
     var canPlay: Bool
     var canUpdate: Bool
@@ -30,6 +31,7 @@ extension GameRowState {
         self.init(game: game, phase: model.phase(of: game), isRunning: model.isRunning(game),
                   showsSignInFailure: model.showsHearthstoneSignInFailure(for: game),
                   needsWoWSignIn: model.needsWoWSignIn(for: game),
+                  needsStorageRecovery: model.gamesNeedingStorageRecovery.contains(game.id),
                   update: model.availableUpdate(for: game), canPlay: model.canPlay(game),
                   canUpdate: model.canUpdate(game), showsEdition: game.install.productCode == "hero" &&
                     (WindowsHeroes.isAvailable || model.heroesEdition(.windows) != nil),
@@ -279,11 +281,11 @@ final class GameCell: NSView {
                 let updates = state.update != nil && GameUpdate.canUpdate(game.install) && !game.isOffline
                 let retry = state.download.canResume
                 let play = state.needsWoWSignIn ? "Sign In and Play…" : "Play"
-                let title = retry ? "Resume" : (updates ? "Update" : play)
+                let title = state.needsStorageRecovery ? "Repair Game Data" : (retry ? "Resume" : (updates ? "Update" : play))
                 if button.title != title { button.title = title }
                 // An update is the one thing in the list asking for attention.
                 button.bezelColor = updates && !retry ? .controlAccentColor : nil
-                button.isEnabled = retry || (updates ? state.canUpdate : state.canPlay)
+                button.isEnabled = state.needsStorageRecovery ? state.canPlay : retry || (updates ? state.canUpdate : state.canPlay)
                 showsButton = true
             }
         }
@@ -365,7 +367,9 @@ final class GameCell: NSView {
             return
         default: return
         }
-        if model.canResumeDownload(uid: game.id) {
+        if state.needsStorageRecovery {
+            Task { await model.recoverWoWUpdate(for: game) }
+        } else if model.canResumeDownload(uid: game.id) {
             Task { await model.resumeDownload(uid: game.id) }
         } else if state.update != nil, GameUpdate.canUpdate(game.install) {
             Task { await model.update(game) }
@@ -414,6 +418,11 @@ final class GameCell: NSView {
         switch state.phase {
         case .idle, .failed: break
         default:
+            if state.needsStorageRecovery {
+                menu.addItem(ActionItem("Repair Game Data", enabled: state.canPlay) { Task { await model.recoverWoWUpdate(for: game) } })
+            } else if state.canPlay {
+                menu.addItem(ActionItem("Play Without Updating") { Task { await model.play(game) } })
+            }
             guard let automatic else { return nil }
             menu.addItem(automatic)
             return menu
@@ -1027,6 +1036,7 @@ private func layOutRow(_ row: NSStackView, in cell: NSView, icon: NSView, text: 
 private func progressDescription(_ progress: UpdateProgress?, waiting: String) -> String {
     guard let progress else { return waiting }
     // Verify Files reading what's there: how far, not how much downloaded.
+    if progress.stage == .applying { return "Installing update… \(Int(progress.fraction * 100))%" }
     if progress.isChecking { return "Checking files… \(Int(progress.fraction * 100))%" }
     let done = ByteCountFormatter.string(fromByteCount: Int64(progress.completedBytes), countStyle: .file)
     let total = ByteCountFormatter.string(fromByteCount: Int64(progress.totalBytes), countStyle: .file)

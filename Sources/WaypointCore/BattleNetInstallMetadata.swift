@@ -164,6 +164,7 @@ public enum BattleNetInstallMetadata {
         var changed = false
         let storage = directory.appendingPathComponent("data").standardizedFileURL
         while let next = pending.popLast() {
+            if next.lastPathComponent == WoWDownloadSpool.directoryName { continue }
             try checkCancellation()
             var info = stat()
             guard lstat(next.path, &info) == 0, info.st_uid == geteuid() else { continue }

@@ -50,6 +50,7 @@ final class AppModel {
     private(set) var games: [Game] = []
     /// The uids of games on other drives not read yet (at launch, until the
     /// first scan off the main thread): neither listed nor offered.
+    private(set) var gamesNeedingStorageRecovery = Set<String>()
     private(set) var unreadGames: Set<String> = []
     private var catalogRevision = 0
     /// Whether rows show the games' pictures and icons from Blizzard's
@@ -1430,7 +1431,11 @@ final class AppModel {
             automaticUpdates.save()
         }
         if result == .completed {
-            if let request, request.kind == .install { await rememberInstallLocation(request.install) }
+            if let request {
+                if request.kind == .install { await rememberInstallLocation(request.install) }
+                let folder = Self.folderKey(request.install.installPath)
+                gamesNeedingStorageRecovery.subtract(games.filter { Self.folderKey($0.install.installPath) == folder }.map(\.id))
+            }
             reload()
             requestBackgroundCheck(force: true)
         }
@@ -1511,7 +1516,7 @@ final class AppModel {
         let folder = Self.folderKey(install.plan.root.path)
         uninstallingFolders.insert(folder)
         // Inside a storage other games share, it's deleted rather than trashed.
-        let deletes = install.plan.unfinishedStorage != nil
+        let deletes = install.plan.deletesSharedDownload
         phases[uid] = .uninstalling(deletes ? "Deleting…" : "Moving to the Trash…")
         Log.notice(.cdn, "cancel_requested", deletes ? "deleting downloaded data" : "moving downloaded data to the Trash",
                    ["uid": uid, "path": folder])
@@ -1770,8 +1775,14 @@ final class AppModel {
         }
     }
 
+    private func canPlayDuringDownload(_ game: Game) -> Bool {
+        guard isNativeWoW(game), game.isInstalled, let request = downloads[game.id]?.request,
+              !uninstallingFolders.contains(Self.folderKey(game.install.installPath)) else { return false }
+        return request.kind == .update || request.kind == .languages
+    }
+
     func canPlay(_ game: Game) -> Bool {
-        !isPreparingToQuit && game.isSupported && !isRunning(game) && !isBusy(game) && !isSigningIn &&
+        !isPreparingToQuit && game.isSupported && !isRunning(game) && (!isBusy(game) || canPlayDuringDownload(game)) && !isSigningIn &&
             // WoW editions share one launch preference slot. Other games
             // can start while a WoW client consumes its handoff.
             !(isNativeWoW(game) && (isFindingWoWAccounts || games.contains { isNativeWoW($0) && phases[$0.id] == .launching }))
@@ -1792,7 +1803,7 @@ final class AppModel {
         }
         Log.info(.launch, "requested", nil, ["uid": game.id, "version": game.install.version ?? "?",
                                              "force_sign_in": forceSignIn, "play_as": accountID != nil])
-        guard discardDownload(uid: game.id) else { return }
+        if !canPlayDuringDownload(game), !discardDownload(uid: game.id) { return }
         do {
             let screen = NSScreen.main ?? NSScreen.screens.first
             let displayID = (screen?.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
@@ -1802,6 +1813,18 @@ final class AppModel {
             var plan = try GameLauncher.plan(for: game, region: regionOverride, display: display)
             if plan.isWindows { phases[game.id] = .preparingWindows(nil) }
             else { phases[game.id] = .signingIn }
+            if isNativeWoW(game) {
+                // Yield this folder before any sign-in wait. If a local commit
+                // already began, let its checkpoint and build records finish.
+                let folder = Self.folderKey(game.install.installPath)
+                let jobs = downloads.values.filter {
+                    $0.request.map { Self.folderKey($0.install.installPath) == folder } == true && ($0.canPause || $0.state == .pausing)
+                }
+                for job in jobs { job.pauseForGameplay() }
+                for job in jobs { await job.waitUntilStopped() }
+                let initialPlan = plan
+                try await Task.detached { try GameLauncher.checkForUnfinishedUpdate(initialPlan) }.value
+            }
             let session = try await GameLauncher.prepareWindows(plan) { [weak self] progress in
                 Task { @MainActor in
                     guard let self, case .preparingWindows = self.phases[game.id] else { return }
@@ -1931,8 +1954,22 @@ final class AppModel {
             Log.info(.launch, "running_check", nil, ["uid": game.id, "running": running.contains(game.id)])
             phases[game.id] = .idle
         } catch {
+            if case LaunchError.recoverableWoWUpdate = error { gamesNeedingStorageRecovery.insert(game.id) }
             Log.error(.launch, "failed", nil, ["uid": game.id, "error": error])
             phases[game.id] = .failed(errorMessage(error))
+        }
+    }
+
+    func recoverWoWUpdate(for game: Game) async {
+        guard canPlay(game), gamesNeedingStorageRecovery.remove(game.id) != nil else { return }
+        let root = URL(fileURLWithPath: game.install.installPath)
+        phases[game.id] = .updating(nil)
+        do {
+            try await Task.detached(priority: .userInitiated) { try GameLauncher.recoverWoWUpdate(at: root) }.value
+            phases[game.id] = .idle
+            reload()
+        } catch {
+            phases[game.id] = .failed("Couldn’t recover the interrupted update. Finish the update or choose Verify Files. \(errorMessage(error))")
         }
     }
 

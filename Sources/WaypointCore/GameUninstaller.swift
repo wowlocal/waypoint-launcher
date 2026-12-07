@@ -25,6 +25,8 @@ public struct UninstallPlan: Sendable, Equatable {
     /// folder it shares with other games: what it added is deleted, since
     /// it sits inside archives the others use and can't go to the Trash.
     public var unfinishedStorage: URL? = nil
+    public var unfinishedSpool: URL? = nil
+    public var deletesSharedDownload: Bool { unfinishedStorage != nil || unfinishedSpool != nil }
 
     /// The user's own files: WoW add-ons, or a Windows game's saves.
     public var hasUserFiles: Bool { !userFiles.isEmpty || windowsHome != nil }
@@ -218,13 +220,14 @@ public struct GameUninstaller: Sendable {
     private func sharedUnfinishedPlan(_ shared: UninstallPlan) -> UninstallPlan? {
         // WoW's own storage, not a copy of one elsewhere in the folder.
         let storage = shared.root.appendingPathComponent("Data/data", isDirectory: true)
-        guard isWoW, CASCStorageWriter.hasUnfinishedUpdate(storage),
-              CASCStorageWriter.unfinishedOwners(storage) == [install.productCode],
-              CASCStorageWriter.unfinishedUpdateBytes(storage) > 0 else { return nil }
+        guard isWoW else { return nil }
         var plan = shared
         plan.items = []
-        plan.unfinishedStorage = storage
-        return plan
+        let spool = WoWDownloadSpool(storage: storage, key: install.key)
+        if (try? spool.exists()) == true { plan.unfinishedSpool = spool.directory }
+        if CASCStorageWriter.hasUnfinishedUpdate(storage), CASCStorageWriter.unfinishedOwners(storage) == [install.productCode],
+           CASCStorageWriter.unfinishedUpdateBytes(storage) > 0 { plan.unfinishedStorage = storage }
+        return plan.deletesSharedDownload ? plan : nil
     }
 
     /// The local storages in `root`: `Data/data` for WoW.
@@ -236,7 +239,7 @@ public struct GameUninstaller: Sendable {
     /// Disk space clearing away an unfinished install gives back: what goes
     /// to the Trash, and what it added to a shared storage.
     public static func unfinishedSize(of plan: UninstallPlan) -> UInt64 {
-        allocatedSize(of: plan.trashed) + (plan.unfinishedStorage.map(CASCStorageWriter.unfinishedUpdateBytes) ?? 0)
+        allocatedSize(of: plan.trashed + [plan.unfinishedSpool].compactMap { $0 }) + (plan.unfinishedStorage.map(CASCStorageWriter.unfinishedUpdateBytes) ?? 0)
     }
 
     private static func created(_ url: URL) -> Date? {
@@ -272,6 +275,19 @@ public struct GameUninstaller: Sendable {
             } else {
                 plan = try self.plan()
             }
+            let spool = WoWDownloadSpool(storage: WoWStorageUpdate.storage(in: plan.root), key: install.key)
+            let spoolLock = isWoW ? try spool.lockExistingParent() : nil
+            defer { spoolLock?.release() }
+            let gate = isWoW ? try WoWStorageUpdate.lock(root: plan.root) : nil
+            defer { gate?.release() }
+            if isWoW {
+                if let owner = try WoWStorageUpdate.unfinishedOwner(in: plan.root) { throw WoWStorageUpdate.interrupted(owner) }
+                if !unfinished, plan.sharesStorage,
+                   CASCStorageWriter.unfinishedOwners(WoWStorageUpdate.storage(in: plan.root))?.contains(install.productCode) == true {
+                    throw LaunchError.recoverableWoWUpdate
+                }
+                try WoWStorageUpdate.ensureIdle(root: plan.root)
+            }
             guard RunningProcesses.inside(plan.root).isEmpty else {
                 throw UninstallError.gameRunning(sharedFolder: plan.sharesStorage ? plan.root.lastPathComponent : nil)
             }
@@ -280,7 +296,7 @@ public struct GameUninstaller: Sendable {
             // (the command-line tool, a second copy of Waypoint), which this
             // one's downloads don't show: it then holds the storage's lock.
             let storages = unfinished ? Self.storages(in: plan.root) : []
-            let locks = try storages.map(StorageLock.init)
+            let locks = try storages.map { try StorageLock($0) }
             try withExtendedLifetime(locks) {
                 // First: it can't be undone, but if it fails nothing has changed.
                 if let storage = plan.unfinishedStorage {
@@ -297,6 +313,10 @@ public struct GameUninstaller: Sendable {
                     }
                 }
                 try carryOut(plan)
+                if isWoW, plan.sharesStorage {
+                    do { try spool.removeIfOwned() }
+                    catch { Log.warning(.install, "spool_cleanup_failed", nil, ["uid": install.uid, "error": error]) }
+                }
             }
             return plan
         }

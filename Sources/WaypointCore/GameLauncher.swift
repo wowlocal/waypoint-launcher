@@ -21,6 +21,7 @@ public struct LaunchPlan: Equatable, Sendable {
     /// for the same account and region (Battle.net's choice) instead of
     /// clearing it. For when Waypoint knows nothing of the licenses.
     public var keepsStoredGameAccount = false
+    var sharedWoWRoot: URL? = nil
     var windows: WindowsLaunchTarget? = nil
     public var isWindows: Bool { windows != nil }
 }
@@ -30,12 +31,16 @@ public enum LaunchError: Error, CustomStringConvertible {
     case intelOnly(String)
     case unsupported(String)
     case spawnFailed(String, Error)
+    case unfinishedUpdate(String)
+    case recoverableWoWUpdate
 
     public var description: String {
         switch self {
         case .notInstalled(let name): "\(name): game files not found"
         case .intelOnly(let name): "\(name) only ships an Intel build and needs Rosetta"
         case .unsupported(let name): "\(name) is not supported yet"
+        case .recoverableWoWUpdate: "An interrupted WoW update left shared game data unfinished. Choose Repair Game Data in Waypoint, or finish the update."
+        case .unfinishedUpdate(let name): "Finish the update for \(name) before playing. Choose Update, Resume, or Verify Files for that edition."
         case .spawnFailed(let name, let error): "Could not start \(name): \(error.localizedDescription)"
         }
     }
@@ -91,9 +96,18 @@ public enum GameLauncher {
             codename: product.codename,
             region: region,
             // Unknown: leave whatever Battle.net set.
-            locale: game.install.tagString.flatMap(TagLanguages.text(in:)) ?? game.install.textLanguage
+            locale: game.install.tagString.flatMap(TagLanguages.text(in:)) ?? game.install.textLanguage,
+            sharedWoWRoot: product.codename == "WoW" ? root : nil
         )
     }
+
+    public static func checkForUnfinishedUpdate(_ plan: LaunchPlan) throws {
+        if let root = plan.sharedWoWRoot { try WoWStorageUpdate.launchLock(root: root).release() }
+    }
+
+    /// Publish the complete, verified objects from a pre-staging Waypoint
+    /// update. An explicit recovery never changes the selected game build.
+    public static func recoverWoWUpdate(at root: URL) throws { try WoWStorageUpdate.recover(root) }
 
     /// Hands the token to the game and starts it. The game outlives us.
     @discardableResult
@@ -103,6 +117,8 @@ public enum GameLauncher {
 
     static func launch(_ plan: LaunchPlan, token: LoginToken, gameName: String, options: LaunchOptions) async throws -> Int32 {
         guard !plan.isWindows else { throw LaunchError.unsupported("Launch Windows games from Waypoint") }
+        let lock = try plan.sharedWoWRoot.map { try WoWStorageUpdate.launchLock(root: $0) }
+        defer { lock?.release() }
         let kept = try options.write(token: token.value, region: plan.region, locale: plan.locale, gameAccount: plan.gameAccount,
                                      keepingStoredGameAccount: plan.keepsStoredGameAccount)
         var fields: [String: Any] = ["codename": plan.codename, "region": plan.region.rawValue, "locale": plan.locale ?? "-"]

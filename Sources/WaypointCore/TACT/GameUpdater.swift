@@ -54,6 +54,7 @@ public struct UpdateProgress: Sendable, Equatable, Codable {
     public enum Stage: String, Sendable, Codable {
         /// Verify Files reading what's on disk, before any download.
         case checking
+        case applying
     }
 
     public init(completedBytes: UInt64, totalBytes: UInt64, completedFiles: Int, totalFiles: Int, stage: Stage? = nil) {
@@ -293,12 +294,21 @@ public struct GameUpdater: Sendable {
             throw UpdateError.gameRunning
         }
         try BattleNet.ensureNotRunning()
-        let fm = FileManager.default
         try install.platform.claim(install: install)
-        try fm.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
         Log.info(.gameUpdate, "apply_started", nil, ["uid": install.uid, "to": plan.target.name, "files": plan.files.count,
                                                     "bytes": plan.downloadSize, "deletions": plan.deletions.count])
 
+        try await stageFiles(plan, progress: progress)
+        try Task.checkCancellation()
+        guard RunningProcesses.inside(root).isEmpty else { throw UpdateError.gameRunning }
+        try BattleNet.ensureNotRunning()
+        try commitFiles(plan, record: record)
+        Log.notice(.gameUpdate, "apply_finished", nil, ["uid": install.uid, "version": plan.target.name, "files": plan.files.count,
+                                                       "deletions": plan.deletions.count, "duration_ms": Int(Date().timeIntervalSince(started) * 1000)])
+    }
+
+    func stageFiles(_ plan: UpdatePlan, progress: @escaping @Sendable (UpdateProgress) -> Void) async throws {
+        try FileManager.default.createDirectory(at: stagingDirectory, withIntermediateDirectories: true)
         // Several paths can share one content key; download it once.
         let unique = Dictionary(plan.files.map { ($0.contentKey, $0) }, uniquingKeysWith: { a, _ in a })
         let total = unique.values.reduce(UInt64(0)) { $0 + $1.size }
@@ -327,12 +337,12 @@ public struct GameUpdater: Sendable {
             }
         }
 
-        // Everything is verified; swap it in (unless Battle.net started meanwhile:
-        // the staged files stay, and the next try picks them up).
-        // Observe pause here, then finish the synchronous commit as a whole.
-        try Task.checkCancellation()
-        guard RunningProcesses.inside(root).isEmpty else { throw UpdateError.gameRunning }
-        try BattleNet.ensureNotRunning()
+    }
+
+    /// The caller holds its launch/update exclusion and has checked for running games.
+    func commitFiles(_ plan: UpdatePlan, record: Bool, durable: Bool = false) throws {
+        let fm = FileManager.default
+        var changed: [URL] = []
         var remainingUses = Dictionary(plan.files.map { ($0.contentKey, 1) }, uniquingKeysWith: +)
         for file in plan.files {
             let staged = stagedURL(file.contentKey)
@@ -353,18 +363,28 @@ public struct GameUpdater: Sendable {
                 throw CocoaError(.fileWriteUnknown, userInfo: [NSFilePathErrorKey: destination.path,
                                                                NSLocalizedDescriptionKey: String(cString: strerror(errno))])
             }
+            if durable {
+                try WoWStorageUpdate.synchronize(destination)
+                changed.append(destination)
+            }
         }
         for path in plan.deletions {
-            try? fm.removeItem(at: try safeURL(path))
+            if durable {
+                let destination = try safeURL(path)
+                if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+                changed.append(destination)
+            } else {
+                try? fm.removeItem(at: try safeURL(path))
+            }
         }
+        if durable { try WoWStorageUpdate.syncDirectories(for: changed, under: root) }
         if record {
             try store.record(install: plan.install, InstalledBuild(buildConfig: plan.target.buildConfig, version: plan.target.name,
                                                               install: plan.install, chosenLanguages: plan.setsLanguages,
                                                               replacedTags: plan.replacedTags))
         }
         try? fm.removeItem(at: stagingDirectory)
-        Log.notice(.gameUpdate, "apply_finished", nil, ["uid": install.uid, "version": plan.target.name, "files": plan.files.count,
-                                                       "deletions": plan.deletions.count, "duration_ms": Int(Date().timeIntervalSince(started) * 1000)])
+
     }
 
     /// Decides what to download and what to delete.

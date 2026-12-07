@@ -60,6 +60,7 @@ public struct CASCInstallPlan: Sendable {
     /// Full archive validation is opt-in, including interrupted repair journals.
     var verifiesStorage = false
 
+    var wowBaseline: WoWStorageUpdate.Baseline?
     /// Everything the plan covers, for progress.
     public var totalSize: UInt64 { storage.reduce(0) { $0 + $1.size } + loose.downloadSize }
     /// What's left to download.
@@ -74,6 +75,7 @@ public struct CASCInstallPlan: Sendable {
         let directory = URL(fileURLWithPath: install.installPath, isDirectory: true)
             .appendingPathComponent(config.dataDirectory, isDirectory: true)
             .appendingPathComponent("data", isDirectory: true)
+        if product.codename == "WoW", FileManager.default.fileExists(atPath: WoWStorageUpdate.marker(in: URL(fileURLWithPath: install.installPath)).path) { return true }
         guard FileManager.default.fileExists(atPath: directory.appendingPathComponent(CASCStorageWriter.journalName).path) else { return false }
         return CASCStorageWriter.hasUnfinishedUpdate(directory) || (try? CASC.scanStorage(directory)) != nil
     }
@@ -122,6 +124,9 @@ public struct CASCInstaller: Sendable {
     var dataRoot: URL { root.appendingPathComponent(config.dataDirectory, isDirectory: true) }
     var looseRoot: URL { config.subfolder.isEmpty ? root : root.appendingPathComponent(config.subfolder, isDirectory: true) }
 
+    private var isWoW: Bool { install.platform == .macOS && product.codename == "WoW" }
+    private var spool: WoWDownloadSpool { WoWDownloadSpool(storage: dataRoot.appendingPathComponent("data"), key: install.key) }
+
     // MARK: Plan
 
     /// The Agent can omit active_tag_string while .build.info still records
@@ -158,6 +163,7 @@ public struct CASCInstaller: Sendable {
                      log: @Sendable (String) -> Void = { _ in },
                      checking: (@Sendable (UpdateProgress) -> Void)? = nil) async throws -> CASCInstallPlan {
         guard config.platform == install.platform else { throw TACTError.malformed("Product configuration platform does not match the installation") }
+        let baseline = isWoW ? try WoWStorageUpdate.Baseline(root: root, storage: dataRoot.appendingPathComponent("data")) : nil
         try install.platform.validate(install: install)
         let started = Date()
         let target: ProductVersion
@@ -195,8 +201,10 @@ public struct CASCInstaller: Sendable {
         })
         var looseInstall = planned
         looseInstall.installPath = looseRoot.path
+        // An interrupted loose-file commit may already have renamed some files.
+        let interruptedCommit = isWoW && FileManager.default.fileExists(atPath: WoWStorageUpdate.marker(in: root).path)
         let (changed, deletions) = try await looseChanges(looseEntries, manifest: installManifest, target: target, cdn: cdn,
-                                                          installedTags: installedTags, verify: verify,
+                                                          installedTags: installedTags, verify: verify, interruptedCommit: interruptedCommit,
                                                           looseInstall: looseInstall, log: log)
         var looseFiles: [UpdatePlan.File] = changed.compactMap { entry in
             encoding.entries[entry.contentKey].map {
@@ -293,7 +301,9 @@ public struct CASCInstaller: Sendable {
                 return true
             }
         }
-        let storedBytes = Self.storedBytes(storage, in: storageDir, verify: verify)
+        let stagedDirectory: URL?
+        if isWoW, present != nil, (try? spool.exists()) == true { stagedDirectory = spool.directory } else { stagedDirectory = nil }
+        let storedBytes = Self.storedBytes(storage, in: storageDir, verify: verify, spool: stagedDirectory)
         try Task.checkCancellation()
         // Download order: archive by archive, front to back; loose CDN files last.
         storage.sort { a, b in
@@ -302,11 +312,12 @@ public struct CASCInstaller: Sendable {
         }
 
         let loose = UpdatePlan(install: looseInstall, target: target, cdn: cdn, files: looseFiles, deletions: deletions)
-        let plan = CASCInstallPlan(install: planned, product: product, config: config, target: target, cdn: cdn,
+        var plan = CASCInstallPlan(install: planned, product: product, config: config, target: target, cdn: cdn,
                                    buildConfig: buildConfigData, cdnConfig: cdnConfigData, archives: archives,
                                    storage: storage, loose: loose, setsLanguages: tags != installedTags || install.buildConfig == nil,
                                    writesLanguageConfig: install.buildConfig == nil || (languages != nil && languages != install.languages),
                                    replacedTags: tags != installedTags ? installedTags : nil, storedBytes: storedBytes, verifiesStorage: verify)
+        plan.wowBaseline = baseline
         Log.info(.install, "casc_plan_ready", nil, [
             "uid": install.uid, "version": target.name, "storage_files": storage.count,
             "storage_bytes": plan.storage.reduce(UInt64(0)) { $0 + $1.size }, "resumed_bytes": storedBytes, "loose_files": looseFiles.count,
@@ -320,10 +331,19 @@ public struct CASCInstaller: Sendable {
 
     /// Bytes of `storage` (sorted by key) an interrupted install or update
     /// already wrote to the storage in `storageDir`.
-    static func storedBytes(_ storage: [StorageItem], in storageDir: URL, verify: Bool = false) -> UInt64 {
+    static func storedBytes(_ storage: [StorageItem], in storageDir: URL, verify: Bool = false, spool: URL? = nil) -> UInt64 {
         var total: UInt64 = 0
-        CASCStorageWriter.forEachResumableKey(in: storageDir, verifying: verify ? storage : nil) { key in
-            if let i = ArchiveIndexes.index(of: key, in: storage) { total += storage[i].size }
+        var live = Set<Key16>()
+        CASCStorageWriter.forEachResumableKey(in: storageDir, verifying: verify || spool != nil ? storage : nil) { key in
+            if let i = ArchiveIndexes.index(of: key, in: storage) {
+                total += storage[i].size
+                if spool != nil { live.insert(key) }
+            }
+        }
+        if let spool {
+            CASCStorageWriter.forEachResumableKey(in: spool, verifying: storage, spool: true) { key in
+                if !live.contains(key), let i = ArchiveIndexes.index(of: key, in: storage) { total += storage[i].size }
+            }
         }
         return total
     }
@@ -336,30 +356,120 @@ public struct CASCInstaller: Sendable {
         try install.platform.validate(install: install)
         try Task.checkCancellation()
         let started = Date()
-        let fm = FileManager.default
-        guard RunningProcesses.inside(root).isEmpty else { throw UpdateError.gameRunning }
-        try BattleNet.ensureNotRunning()
-        // Restore traversal on known legacy data-directory modes before
-        // inspecting storage. This changes permissions, not build data.
-        if install.platform == .macOS { try BattleNetInstallMetadata.prepareDataDirectory(dataRoot) }
         let storageDir = dataRoot.appendingPathComponent("data", isDirectory: true)
-        // An update (or another product joining a shared storage): afterwards,
-        // drop what no installed build needs any more.
-        let storageExisted = (try? CASC.scanStorage(storageDir)) != nil
-
+        if install.platform == .macOS {
+            if !isWoW {
+                guard RunningProcesses.inside(root).isEmpty else { throw UpdateError.gameRunning }
+                try BattleNet.ensureNotRunning()
+                try BattleNetInstallMetadata.prepareDataDirectory(dataRoot)
+            } else if access(storageDir.path, X_OK) != 0, errno == EACCES {
+                // Older Agent permissions can hide an entire published store.
+                // Restore traversal before deciding that this is a fresh install.
+                let gate = try WoWStorageUpdate.lock(root: root)
+                defer { gate.release() }
+                try WoWStorageUpdate.ensureIdle(root: root)
+                try BattleNetInstallMetadata.prepareDataDirectory(dataRoot)
+            }
+        }
+        let spool = self.spool
+        let storageExisted = try CASC.scanStorage(storageDir) != nil
+        let staged = isWoW && storageExisted
+        if let baseline = plan.wowBaseline {
+            try baseline.validate(root: root, storage: storageDir)
+        }
+        // A fresh install has no playable store. Preserve its streaming,
+        // single-copy write path. Once any edition has published indexes,
+        // even adding a new edition must stage outside the live archives.
+        if !staged {
+            guard RunningProcesses.inside(root).isEmpty else { throw UpdateError.gameRunning }
+        }
+        try BattleNet.ensureNotRunning()
         let total = plan.totalSize
         let storageBytes = plan.storage.reduce(UInt64(0)) { $0 + $1.size }
         let remainingStorage = storageBytes - min(plan.storedBytes, storageBytes)
-        let remainingLoose = try GameUpdater(install: plan.loose.install).remainingStagingBytes(for: plan.loose.files)
-        let needed = remainingStorage + remainingLoose
-        let available = try availableCapacity(root)
-        guard available > needed + (1 << 30) else { throw UpdateError.notEnoughSpace(needed: needed, available: available) }
-        // Fail an unrepaired index before writing configs, loose files, or
-        // build records. A pending writer will rewrite the indexes itself.
-        if plan.storage.isEmpty, storageExisted,
-           !fm.fileExists(atPath: storageDir.appendingPathComponent(CASCStorageWriter.journalName).path) {
-            try repairIndexes(in: storageDir, structure: plan.verifiesStorage)
+        let updater = GameUpdater(install: plan.loose.install, versions: versions, store: store)
+        let remainingLoose = try updater.remainingStagingBytes(for: plan.loose.files)
+        var needed = remainingStorage + remainingLoose
+        let counter = ByteCounter(total: total)
+        var liveJournal = Set<Key16>()
+        if staged {
+            CASCStorageWriter.forEachResumableKey(in: storageDir, verifying: plan.storage) { liveJournal.insert($0) }
+            // One spool archive overlaps its live copy until that copy is durable.
+            let toCopy = plan.storage.reduce(UInt64(0)) { $0 + (liveJournal.contains($1.key) ? 0 : $1.size) }
+            needed += min(CASC.archiveSize, toCopy)
         }
+        let available = try availableCapacity(staged ? storageDir : root)
+        guard available > needed + (1 << 30) else { throw UpdateError.notEnoughSpace(needed: needed, available: available) }
+
+        var stagingLock: StorageLock?
+        var stagedWriter: CASCStorageWriter?
+        defer { stagingLock?.release() }
+        if staged {
+            try WoWStorageUpdate.checkOwner(install, root: root, directory: storageDir)
+            stagingLock = try spool.acquire(storage: storageDir)
+            if !plan.storage.isEmpty {
+                let writer = try CASCStorageWriter(directory: spool.directory, allowExisting: false, verifying: nil, journalItems: plan.storage)
+                stagedWriter = writer
+                try await fetchStorage(plan, writer: writer, alreadyLive: liveJournal, counter: counter, progress: progress)
+            }
+            if !plan.loose.isEmpty {
+                let base = counter.completed
+                try await updater.stageFiles(plan.loose) { p in
+                    progress(UpdateProgress(completedBytes: base + p.completedBytes, totalBytes: total,
+                                            completedFiles: p.completedFiles, totalFiles: p.totalFiles, stage: p.stage))
+                }
+            }
+        }
+
+        // Fetch missing CDN index files before reserving the live installation.
+        let indexDir = dataRoot.appendingPathComponent("indices", isDirectory: true)
+        let indexes = try await prepareIndexes(plan, directory: indexDir)
+        try Task.checkCancellation()
+        // Once the first live file changes, an ordinary Pause must let the
+        // whole local commit finish. A crash is covered by the on-disk marker.
+        if staged {
+            let commitBytes = try stagedWriter?.stagedBytes(for: plan.storage, excluding: liveJournal) ?? 0
+            try stagedWriter?.sealSpool()
+            stagedWriter = nil
+            try Task.checkCancellation()
+            try await Task {
+                try await commit(plan, staged: true, spool: spool, storageExisted: storageExisted, indexes: indexes,
+                                 commitBytes: commitBytes, counter: counter, started: started, progress: progress)
+            }.value
+            do { try spool.removeIfOwned() }
+            catch { Log.warning(.install, "spool_cleanup_failed", nil, ["uid": install.uid, "error": error]) }
+        } else {
+            try await commit(plan, staged: false, spool: spool, storageExisted: storageExisted, indexes: indexes,
+                             commitBytes: needed, counter: counter, started: started, progress: progress)
+        }
+    }
+
+    private func commit(_ plan: CASCInstallPlan, staged: Bool, spool: WoWDownloadSpool, storageExisted: Bool, indexes: [(URL, URL)],
+                        commitBytes: UInt64, counter: ByteCounter, started: Date,
+                        progress: @escaping @Sendable (UpdateProgress) -> Void) async throws {
+        let fm = FileManager.default
+        let storageDir = dataRoot.appendingPathComponent("data", isDirectory: true).resolvingSymlinksInPath()
+        let indexDir = dataRoot.appendingPathComponent("indices", isDirectory: true)
+        let updater = GameUpdater(install: plan.loose.install, versions: versions, store: store)
+        let total = counter.total
+        var commitLock: StorageLock?
+        defer { commitLock?.release() }
+        if isWoW {
+            commitLock = try WoWStorageUpdate.lock(root: root, creating: true)
+            try WoWStorageUpdate.checkOwner(install, root: root, directory: storageDir)
+            try WoWStorageUpdate.ensureIdle(root: root)
+            if let baseline = plan.wowBaseline { try baseline.validate(root: root, storage: storageDir) }
+        } else {
+            guard RunningProcesses.inside(root).isEmpty else { throw UpdateError.gameRunning }
+            try BattleNet.ensureNotRunning()
+        }
+        try Task.checkCancellation()
+        if staged {
+            let free = try availableCapacity(storageDir)
+            let peak = min(CASC.archiveSize, commitBytes)
+            guard free > peak + (1 << 30) else { throw UpdateError.notEnoughSpace(needed: peak, available: free) }
+        }
+        if isWoW { try BattleNetInstallMetadata.prepareDataDirectory(dataRoot) }
         // An update stops before writing anything if the storage is damaged
         // where new files would go (issue #19); Verify Files repairs it.
         if !plan.storage.isEmpty, storageExisted, !plan.verifiesStorage,
@@ -373,37 +483,31 @@ public struct CASCInstaller: Sendable {
                 throw UpdateError.storageDamaged(storageDir.path)
             }
         }
+        if staged {
+            try WoWStorageUpdate.ensureIdle(root: root)
+            try WoWStorageUpdate.begin(.storage, owner: install.productCode, root: root)
+            progress(UpdateProgress(completedBytes: 0, totalBytes: commitBytes, completedFiles: 0, totalFiles: 0, stage: .applying))
+        }
+        // Fail an unrepaired index before writing configs, loose files, or
+        // build records. A pending writer will rewrite the indexes itself.
+        if plan.storage.isEmpty, storageExisted,
+           !fm.fileExists(atPath: storageDir.appendingPathComponent(CASCStorageWriter.journalName).path) {
+            try repairIndexes(in: storageDir, structure: plan.verifiesStorage)
+        }
         try install.platform.claim(install: install)
-        Log.notice(.install, "casc_apply_started", nil, ["uid": install.uid, "bytes": needed, "resumed_bytes": plan.storedBytes,
+        Log.notice(.install, "casc_apply_started", nil, ["uid": install.uid, "bytes": commitBytes, "resumed_bytes": plan.storedBytes,
                                                          "path": root.path])
 
         // Configs and CDN indexes, as the Agent keeps them.
         try write(plan.buildConfig, to: configURL(plan.target.buildConfig))
         try write(plan.cdnConfig, to: configURL(plan.target.cdnConfig))
-        let indexDir = dataRoot.appendingPathComponent("indices", isDirectory: true)
         try fm.createDirectory(at: indexDir, withIntermediateDirectories: true)
-        for archive in plan.archives {
-            let destination = indexDir.appendingPathComponent("\(archive).index")
-            if fm.fileExists(atPath: destination.path) { continue }
-            try copy(try await plan.cdn.cachedFile(.data, archive, suffix: ".index"), to: destination)
-        }
-        // The CDN config's other indexes, as the Agent keeps them. The game
-        // can fetch these itself, so a missing one is logged, not fatal.
-        // (archive-group and patch-archive-group aren't on the CDN; the Agent
-        // builds them locally from the archive indexes. Not written yet.)
+        for (source, destination) in indexes { try copy(source, to: destination) }
         let cdnConfig = TACTConfig(String(decoding: plan.cdnConfig, as: UTF8.self))
-        var extraIndexes: [(CDNClient.Kind, String)] = cdnConfig["patch-archives"].map { (.patch, $0) }
-        if let fileIndex = cdnConfig["file-index"].first { extraIndexes.append((.data, fileIndex)) }
-        if let patchFileIndex = cdnConfig["patch-file-index"].first { extraIndexes.append((.patch, patchFileIndex)) }
-        for (kind, hash) in extraIndexes {
-            let destination = indexDir.appendingPathComponent("\(hash).index")
-            if fm.fileExists(atPath: destination.path) { continue }
-            do {
-                try copy(try await plan.cdn.cachedFile(kind, hash, suffix: ".index"), to: destination)
-            } catch {
-                if Task.isCancelled || NetworkRetry.isCancellation(error) { throw error }
-                Log.warning(.install, "index_unavailable", nil, ["uid": install.uid, "index": hash, "kind": kind.rawValue, "error": error])
-            }
+        if staged {
+            let metadata = [configURL(plan.target.buildConfig), configURL(plan.target.cdnConfig)] + indexes.map { $0.1 }
+            for file in metadata { try WoWStorageUpdate.synchronize(file) }
+            try WoWStorageUpdate.syncDirectories(for: metadata, under: dataRoot)
         }
         // The group indexes the Agent builds from those (not on the CDN).
         // The game would otherwise merge them itself at startup, so a failure
@@ -424,28 +528,48 @@ public struct CASCInstaller: Sendable {
 
         // Local storage: a new one, or new files appended to the existing one
         // (an update, or another product sharing the folder).
-        let counter = ByteCounter(total: total)
         let resuming = fm.fileExists(atPath: storageDir.appendingPathComponent(CASCStorageWriter.journalName).path)
         if !plan.storage.isEmpty || resuming {
-            try await writeStorage(plan, to: storageDir, counter: counter, progress: progress)
+            let writer = try CASCStorageWriter(directory: storageDir, allowExisting: true,
+                verifying: plan.verifiesStorage ? plan.storage : nil, owner: install.productCode,
+                journalItems: staged ? plan.storage : nil, durableStart: staged)
+            if staged {
+                if !plan.storage.isEmpty {
+                    try CASCStorageWriter.installStaged(plan.storage, from: spool.directory, into: writer) { bytes in
+                        progress(UpdateProgress(completedBytes: bytes, totalBytes: commitBytes, completedFiles: 0, totalFiles: 0, stage: .applying))
+                    }
+                }
+            } else {
+                try await fetchStorage(plan, writer: writer, alreadyLive: [], counter: counter, progress: progress)
+                try Task.checkCancellation()
+            }
+            if isWoW { try WoWStorageUpdate.ensureIdle(root: root) }
+            else {
+                guard RunningProcesses.inside(root).isEmpty else { throw UpdateError.gameRunning }
+                try BattleNet.ensureNotRunning()
+            }
+            try writer.finish(durable: staged)
+            Log.info(.install, "storage_written", nil, ["uid": install.uid, "files": writer.count, "update": writer.isUpdate])
             // Verifying ends with the storage the game will accept, or says
             // it can't: a resumed download skipped the repair at its start.
             if plan.verifiesStorage, resuming { try repairIndexes(in: storageDir, structure: true) }
         }
 
-        // Loose files (the game's .app and friends), verified like updates.
-        try Task.checkCancellation()
+        // Once loose files may have changed, recovering must also finish the
+        // target's build records, even if a retry finds nothing to download.
+        if staged { try WoWStorageUpdate.begin(.files, owner: install.productCode, root: root) }
         try fm.createDirectory(at: looseRoot, withIntermediateDirectories: true)
-        if !plan.loose.isEmpty {
-            let base = counter.completed
-            var updater = GameUpdater(install: plan.loose.install, versions: versions, store: store)
-            updater.availableCapacity = availableCapacity
-            try await updater.apply(plan.loose, record: false) { p in
-                    progress(UpdateProgress(completedBytes: base + p.completedBytes, totalBytes: total,
-                                            completedFiles: p.completedFiles, totalFiles: p.totalFiles))
-                }
+        if staged {
+            if !plan.loose.isEmpty { try updater.commitFiles(plan.loose, record: false, durable: true) }
         } else {
             try Task.checkCancellation()
+            if !plan.loose.isEmpty {
+                let base = counter.completed
+                try await updater.apply(plan.loose, record: false) { p in
+                    progress(UpdateProgress(completedBytes: base + p.completedBytes, totalBytes: total,
+                                            completedFiles: p.completedFiles, totalFiles: p.totalFiles, stage: p.stage))
+                }
+            }
         }
 
         // The loose-file commit and build records finish together. A pause
@@ -472,6 +596,13 @@ public struct CASCInstaller: Sendable {
         record.tagString = plan.install.tagString ?? config.tagString(region: region, languages: plan.install.languages)
         try store.record(install: record, InstalledBuild(buildConfig: plan.target.buildConfig, version: plan.target.name, install: record,
                                                           chosenLanguages: plan.setsLanguages, replacedTags: plan.replacedTags))
+        if staged {
+            let records = [root.appendingPathComponent(".build.info"), store.file]
+                + (config.subfolder.isEmpty ? [] : [looseRoot.appendingPathComponent(".flavor.info")])
+            for file in records { try WoWStorageUpdate.synchronize(file) }
+            try WoWStorageUpdate.syncDirectories(for: records, under: root)
+            try WoWStorageUpdate.clearMarker(in: root)
+        }
         // A shared storage's journal can belong to a paused sibling product.
         // Its new build is not recorded yet, so cleanup would discard its
         // downloaded files. Keep them when finishing any interrupted write.
@@ -499,6 +630,13 @@ public struct CASCInstaller: Sendable {
     public func repairIndexes(structure: Bool = false) throws -> CASC.IndexRepair {
         guard config.platform == install.platform else { throw TACTError.malformed("Product configuration platform does not match the installation") }
         try install.platform.validate(install: install)
+        let lock = isWoW ? try WoWStorageUpdate.lock(root: root) : nil
+        defer { lock?.release() }
+        if isWoW {
+            if let owner = try WoWStorageUpdate.unfinishedOwner(in: root) { throw WoWStorageUpdate.interrupted(owner) }
+            try WoWStorageUpdate.checkOwner(install, root: root, directory: dataRoot.appendingPathComponent("data"))
+            try WoWStorageUpdate.ensureIdle(root: root)
+        }
         guard RunningProcesses.inside(root).isEmpty else { throw UpdateError.gameRunning }
         try BattleNet.ensureNotRunning()
         if install.platform == .macOS { try BattleNetInstallMetadata.prepareDataDirectory(dataRoot) }
@@ -637,18 +775,45 @@ public struct CASCInstaller: Sendable {
         return cdn.cacheDirectory.appendingPathComponent(cdn.relativePath(.data, key, suffix: ".decoded"))
     }
 
-    private func writeStorage(_ plan: CASCInstallPlan, to storageDir: URL, counter: ByteCounter,
+    private func prepareIndexes(_ plan: CASCInstallPlan, directory indexDir: URL) async throws -> [(URL, URL)] {
+        let fm = FileManager.default
+        var copies: [(URL, URL)] = []
+        for archive in plan.archives {
+            let destination = indexDir.appendingPathComponent("\(archive).index")
+            if fm.fileExists(atPath: destination.path) { continue }
+            copies.append((try await plan.cdn.cachedFile(.data, archive, suffix: ".index"), destination))
+        }
+        // The CDN config's other indexes, as the Agent keeps them. The game
+        // can fetch these itself, so a missing one is logged, not fatal.
+        // (archive-group and patch-archive-group aren't on the CDN; the Agent
+        // builds them locally from the archive indexes. Not written yet.)
+        let cdnConfig = TACTConfig(String(decoding: plan.cdnConfig, as: UTF8.self))
+        var extraIndexes: [(CDNClient.Kind, String)] = cdnConfig["patch-archives"].map { (.patch, $0) }
+        if let fileIndex = cdnConfig["file-index"].first { extraIndexes.append((.data, fileIndex)) }
+        if let patchFileIndex = cdnConfig["patch-file-index"].first { extraIndexes.append((.patch, patchFileIndex)) }
+        for (kind, hash) in extraIndexes {
+            let destination = indexDir.appendingPathComponent("\(hash).index")
+            if fm.fileExists(atPath: destination.path) { continue }
+            do {
+                copies.append((try await plan.cdn.cachedFile(kind, hash, suffix: ".index"), destination))
+            } catch {
+                if Task.isCancelled || NetworkRetry.isCancellation(error) { throw error }
+                Log.warning(.install, "index_unavailable", nil, ["uid": install.uid, "index": hash, "kind": kind.rawValue, "error": error])
+            }
+        }
+        return copies
+    }
+
+    private func fetchStorage(_ plan: CASCInstallPlan, writer: CASCStorageWriter, alreadyLive: Set<Key16>, counter: ByteCounter,
                               progress: @escaping @Sendable (UpdateProgress) -> Void) async throws {
-        let writer = try CASCStorageWriter(directory: storageDir, allowExisting: true, verifying: plan.verifiesStorage ? plan.storage : nil,
-                                           owner: install.productCode)
         let storage = plan.storage
         var stored: UInt64 = 0
         let batches = Self.batches(storage, maxBytes: maxBatchBytes, maxGap: maxGapBytes) { item in
-            guard writer.contains(item.key) else { return false }
+            guard alreadyLive.contains(item.key) || writer.contains(item.key) else { return false }
             stored += item.size
             return true
         }
-        counter.add(stored)
+        progress(counter.add(stored))
         Log.notice(.install, writer.isUpdate ? "storage_update" : "storage_new", nil,
                    ["uid": install.uid, "batches": batches.count, "already_stored_bytes": stored])
 
@@ -672,12 +837,7 @@ public struct CASCInstaller: Sendable {
                 next()
             }
         }
-        // Battle.net may have started during a long download: leave the index
-        // files alone then; the journal keeps what was downloaded for next time.
-        try Task.checkCancellation()
-        try BattleNet.ensureNotRunning()
-        try writer.finish()
-        Log.info(.install, "storage_written", nil, ["uid": install.uid, "files": writer.count, "update": writer.isUpdate])
+
     }
 
     /// Which loose files to download and delete. A fresh install downloads
@@ -695,12 +855,12 @@ public struct CASCInstaller: Sendable {
     /// `wanted` is `manifest` (the target build's) selected with the new
     /// tags; `installedTags` are what's on disk now.
     private func looseChanges(_ wanted: [InstallManifest.Entry], manifest: InstallManifest, target: ProductVersion,
-                              cdn: CDNClient, installedTags: String, verify: Bool, looseInstall: ProductInstall,
+                              cdn: CDNClient, installedTags: String, verify: Bool, interruptedCommit: Bool, looseInstall: ProductInstall,
                               log: @Sendable (String) -> Void) async throws -> (changed: [InstallManifest.Entry], deletions: [String]) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: looseRoot.path) else { return (wanted, []) }
         var previous: [String: Data]?
-        if !verify, let installed = install.buildConfig {
+        if !verify || interruptedCommit, let installed = install.buildConfig {
             if installed == target.buildConfig {
                 previous = Dictionary(Self.looseEntries(manifest, tags: installedTags).map { ($0.path, $0.contentKey) },
                                       uniquingKeysWith: { a, _ in a })
@@ -722,13 +882,20 @@ public struct CASCInstaller: Sendable {
         }
         try Task.checkCancellation()
         let updater = GameUpdater(install: looseInstall, versions: versions, store: store)
-        return try GameUpdater.diff(
-            wanted: wanted, previous: previous,
+        var diff = try GameUpdater.diff(
+            wanted: wanted, previous: interruptedCommit ? nil : previous,
             localSize: { path in
                 guard let url = try? updater.safeURL(path) else { return nil }
                 return (try? fm.attributesOfItem(atPath: url.path)[.size] as? UInt64) ?? nil
             },
             localHash: { path, _ in try GameUpdater.md5(of: try updater.safeURL(path)) })
+        if interruptedCommit, let previous {
+            let removed = Set(previous.keys).subtracting(wanted.map(\.path))
+            diff.deletions = removed.filter { path in
+                (try? updater.safeURL(path)).map { fm.fileExists(atPath: $0.path) } == true
+            }.sorted()
+        }
+        return diff
     }
 
     // MARK: Pieces
