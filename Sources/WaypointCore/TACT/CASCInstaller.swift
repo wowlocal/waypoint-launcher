@@ -374,6 +374,7 @@ public struct CASCInstaller: Sendable {
         let spool = self.spool
         let storageExisted = try CASC.scanStorage(storageDir) != nil
         let staged = isWoW && storageExisted
+        if WoWStorageUpdate.allowsWaiting && !staged { throw UpdateError.unfinishedStorage(storageDir.path) }
         if let baseline = plan.wowBaseline {
             try baseline.validate(root: root, storage: storageDir)
         }
@@ -406,7 +407,13 @@ public struct CASCInstaller: Sendable {
         defer { stagingLock?.release() }
         if staged {
             try WoWStorageUpdate.checkOwner(install, root: root, directory: storageDir)
-            stagingLock = try spool.acquire(storage: storageDir)
+            if WoWStorageUpdate.allowsWaiting {
+                stagingLock = try await WoWStorageUpdate.acquireWhenAvailable(root: root, progress: {
+                    progress(UpdateProgress(completedBytes: 0, totalBytes: total, completedFiles: 0, totalFiles: 0, stage: .waitingForStorage))
+                }) { try spool.acquire(storage: storageDir) }
+            } else {
+                stagingLock = try spool.acquire(storage: storageDir)
+            }
             if !plan.storage.isEmpty {
                 let writer = try CASCStorageWriter(directory: spool.directory, allowExisting: false, verifying: nil, journalItems: plan.storage)
                 stagedWriter = writer
@@ -431,11 +438,14 @@ public struct CASCInstaller: Sendable {
             let commitBytes = try stagedWriter?.stagedBytes(for: plan.storage, excluding: liveJournal) ?? 0
             try stagedWriter?.sealSpool()
             stagedWriter = nil
-            try Task.checkCancellation()
-            try await Task {
-                try await commit(plan, staged: true, spool: spool, storageExisted: storageExisted, indexes: indexes,
-                                 commitBytes: commitBytes, counter: counter, started: started, progress: progress)
-            }.value
+            try await WoWStorageUpdate.publish(root: root, waiting: {
+                progress(UpdateProgress(completedBytes: total, totalBytes: total, completedFiles: 0, totalFiles: 0, stage: .waitingForGame))
+            }) {
+                try await Task {
+                    try await commit(plan, staged: true, spool: spool, storageExisted: storageExisted, indexes: indexes,
+                                     commitBytes: commitBytes, counter: counter, started: started, progress: progress)
+                }.value
+            }
             do { try spool.removeIfOwned() }
             catch { Log.warning(.install, "spool_cleanup_failed", nil, ["uid": install.uid, "error": error]) }
         } else {
@@ -455,9 +465,11 @@ public struct CASCInstaller: Sendable {
         var commitLock: StorageLock?
         defer { commitLock?.release() }
         if isWoW {
-            commitLock = try WoWStorageUpdate.lock(root: root, creating: true)
+            // Staged publication already owns the physical gate through publish().
+            if !staged { commitLock = try WoWStorageUpdate.lock(root: root, creating: true) }
             try WoWStorageUpdate.checkOwner(install, root: root, directory: storageDir)
             try WoWStorageUpdate.ensureIdle(root: root)
+            try WoWStorageUpdate.validateDestination?()
             if let baseline = plan.wowBaseline { try baseline.validate(root: root, storage: storageDir) }
         } else {
             guard RunningProcesses.inside(root).isEmpty else { throw UpdateError.gameRunning }
@@ -628,9 +640,13 @@ public struct CASCInstaller: Sendable {
     /// before reading anything: see `CASC.repairStructure` (issue #19).
     @discardableResult
     public func repairIndexes(structure: Bool = false) throws -> CASC.IndexRepair {
+        try repairIndexes(structure: structure, holdingWoWGate: false)
+    }
+
+    func repairIndexes(structure: Bool, holdingWoWGate: Bool) throws -> CASC.IndexRepair {
         guard config.platform == install.platform else { throw TACTError.malformed("Product configuration platform does not match the installation") }
         try install.platform.validate(install: install)
-        let lock = isWoW ? try WoWStorageUpdate.lock(root: root) : nil
+        let lock = isWoW && !holdingWoWGate ? try WoWStorageUpdate.lock(root: root) : nil
         defer { lock?.release() }
         if isWoW {
             if let owner = try WoWStorageUpdate.unfinishedOwner(in: root) { throw WoWStorageUpdate.interrupted(owner) }

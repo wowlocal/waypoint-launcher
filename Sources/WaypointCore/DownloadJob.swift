@@ -37,6 +37,10 @@ public final class DownloadJob {
         guard let record = checkpoint?.record else { return false }
         return record.automaticUpdate == false && record.request.kind == .update && record.failure == nil
     }
+    public var continuesDuringGameplay: Bool {
+        checkpoint?.record.continuesDuringGameplay == true && request?.canStageDuringGameplay == true
+    }
+    public private(set) var pendingGameplayRestore = false
     public var canPause: Bool { state == .running }
     public var canResume: Bool {
         switch state {
@@ -72,18 +76,20 @@ public final class DownloadJob {
         keepsMacAwake = record.keepsMacAwake
         state = restoring ? .paused : .ready
         self.checkpoint = checkpoint
+        pendingGameplayRestore = restoring && continuesDuringGameplay && record.failure == nil
     }
 
     /// A second caller cannot start a duplicate task, including while pausing.
     @discardableResult
     public func run() async -> State {
         guard state == .ready || canResume else { return state }
+        pendingGameplayRestore = false
         generation = UUID()
         let generation = generation
         let speed = DownloadSpeed()
         self.speed = speed
         // Checking starts over: the row goes back to waiting, not to where it was.
-        if progress?.isChecking == true { progress = nil }
+        if progress?.isChecking == true || progress?.isWaiting == true { progress = nil }
         state = .running
         do { try saveCheckpoint() }
         catch {
@@ -95,16 +101,17 @@ public final class DownloadJob {
             let result: State
             do {
                 try Task.checkCancellation()
-                try await DownloadSpeed.$current.withValue(speed) {
-                    try await operation { [weak self] progress in
-                        Task { @MainActor in
-                            guard let self, self.generation == generation,
-                                  self.state == .running || self.state == .pausing else { return }
-                            self.progress = progress
-                            // Checking isn't kept (`savedProgress`): nothing to save while it runs.
-                            if !progress.isChecking { self.checkpointIfNeeded(force: false) }
-                        }
+                let report: Progress = { [weak self] value in
+                    Task { @MainActor in
+                        guard let self, self.generation == generation, self.state == .running || self.state == .pausing else { return }
+                        let wasWaiting = self.progress?.isWaiting == true
+                        self.progress = value
+                        if wasWaiting != value.isWaiting { self.updateSleepPrevention() }
+                        if !value.isChecking { self.checkpointIfNeeded(force: false) }
                     }
+                }
+                try await WoWStorageUpdate.$allowsWaiting.withValue(continuesDuringGameplay) {
+                    try await DownloadSpeed.$current.withValue(speed) { try await operation(report) }
                 }
                 // Finishing an already-started commit wins over a late pause.
                 result = .completed
@@ -123,6 +130,7 @@ public final class DownloadJob {
                 }
             }
             self.task = nil
+            if result == .paused, progress?.isWaiting == true { progress = checkpoint?.record.progress }
             state = result
             if case .failed = result { checkpoint?.record.automaticUpdate = nil }
             do {
@@ -149,12 +157,42 @@ public final class DownloadJob {
     /// Gameplay takes scheduled work out of the scheduler until the person
     /// resumes it. A checkpoint write failure must still stop the transfer.
     public func pauseForGameplay() {
-        guard canPause else { return }
+        guard !continuesDuringGameplay, canPause else { return }
         if isAutomaticUpdate, let checkpoint {
             checkpoint.record.automaticUpdate = false
             checkpointIfNeeded(force: true)
         }
         pause()
+    }
+
+    public func enableGameplayContinuation(updating request: DownloadRequest? = nil) -> Bool {
+        guard let checkpoint, self.request?.canStageDuringGameplay == true, canResume else { return false }
+        pendingGameplayRestore = false
+        let prior = checkpoint.record
+        if let request {
+            guard request.canStageDuringGameplay, request.install.isSameInstallation(as: prior.request.install) else { return false }
+            checkpoint.record.request = request
+        }
+        checkpoint.record.continuesDuringGameplay = true
+        if checkpoint.record.automaticUpdate == true { checkpoint.record.automaticUpdate = false }
+        state = .paused
+        do {
+            try saveCheckpoint()
+            return true
+        }
+        catch {
+            checkpoint.record = prior
+            state = .failed("Could not save download state: \(errorMessage(error))")
+            return false
+        }
+    }
+
+    /// Quit preserves the explicit Resume; the person's Pause revokes it.
+    public func pauseByPerson() {
+        pendingGameplayRestore = false
+        checkpoint?.record.continuesDuringGameplay = nil
+        pause()
+        checkpointIfNeeded(force: true)
     }
 
     public func waitUntilStopped() async { if let task { _ = await task.value } }
@@ -193,7 +231,7 @@ public final class DownloadJob {
         guard let value = progress, !value.isChecking else { return nil }
         // Older versions can still restore this job. Applying counts local
         // copies, so never serialize that transient stage as download progress.
-        if value.stage == .applying { return checkpoint?.record.progress }
+        if value.stage == .applying || value.isWaiting { return checkpoint?.record.progress }
         return value
     }
 
@@ -212,7 +250,7 @@ public final class DownloadJob {
     }
 
     private func updateSleepPrevention() {
-        if keepsMacAwake && (state == .running || state == .pausing) {
+        if keepsMacAwake && progress?.isWaiting != true && (state == .running || state == .pausing) {
             if sleepPrevention == nil { sleepPrevention = DownloadSleepPrevention(uid: uid) }
         } else {
             sleepPrevention = nil

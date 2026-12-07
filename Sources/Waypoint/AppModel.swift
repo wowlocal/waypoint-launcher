@@ -626,6 +626,19 @@ final class AppModel {
             return true
         }, by: libraryOrder, id: \.install.uid)
         refreshRunning(processes: processes)
+        for (uid, job) in downloads where job.pendingGameplayRestore {
+            guard let request = job.request, let game = discoveredGames.first(where: { $0.id == uid }),
+                  game.install.productCode == request.install.productCode, Self.folderKey(game.install.installPath) == Self.folderKey(request.install.installPath), !game.isOffline else { continue }
+            Task {
+                guard !isPreparingToQuit, downloads[uid] === job, job.pendingGameplayRestore, job.canResume else { return }
+                if request.install != game.install, request.install.buildConfig == game.install.buildConfig {
+                    var refreshed = request
+                    refreshed.install = game.install
+                    guard job.enableGameplayContinuation(updating: refreshed) else { return }
+                }
+                await runDownload(uid: uid)
+            }
+        }
         Log.info(.library, "scanned", nil, ["games": games.map { "\($0.install.uid)@\($0.install.version ?? "?")" }.joined(separator: ","),
                                             "missing": found.filter { !$0.isInstalled && !$0.isOffline }.map(\.id).joined(separator: ","),
                                             "offline": found.filter(\.isOffline).map(\.id).joined(separator: ",")])
@@ -919,7 +932,7 @@ final class AppModel {
     /// goes too, or it would hold the other games' updates for nothing.
     private func forgetObsoleteAutomaticCheckpoints() {
         for game in games where game.isInstalled {
-            guard let job = downloads[game.id], job.isAutomaticUpdate || job.isTakenOverFromSchedule, job.state == .paused,
+            guard let job = downloads[game.id], !job.continuesDuringGameplay, job.isAutomaticUpdate || job.isTakenOverFromSchedule, job.state == .paused,
                   let target = job.request?.target?.buildConfig, target == game.install.buildConfig else { continue }
             do { try downloadQueue.remove(key: game.id) }
             catch { Log.warning(.cdn, "automatic_checkpoint_cleanup_failed", nil, ["uid": game.id, "error": error]) }
@@ -1445,7 +1458,7 @@ final class AppModel {
 
     func pauseDownload(uid: String) {
         takeManualControl(of: uid)
-        downloads[uid]?.pause()
+        downloads[uid]?.pauseByPerson()
     }
 
     func downloadBytesPerSecond(uid: String) -> Double? { downloads[uid]?.bytesPerSecond }
@@ -1561,17 +1574,26 @@ final class AppModel {
     }
 
     func canResumeDownload(uid: String) -> Bool {
-        guard !isPreparingToQuit, let job = downloads[uid], job.canResume, !running.contains(uid),
+        guard !isPreparingToQuit, let job = downloads[uid], job.canResume,
               !isUninstalling(uid: uid), !games.contains(where: { $0.id == uid && $0.isOffline }),
               let install = job.request?.install else { return false }
         guard !running.isEmpty else { return true }
+        if job.request?.canStageDuringGameplay == true { return true }
+        guard !running.contains(uid) else { return false }
         let folder = Self.folderKey(install.installPath)
         return !discoveredGames.contains { isRunning($0) && Self.folderKey($0.install.installPath) == folder }
     }
 
     func resumeDownload(uid: String) async {
         guard canResumeDownload(uid: uid) else { return }
-        if isAutomaticDownload(uid: uid), let job = downloads[uid], let game = games.first(where: { $0.id == uid }) {
+        if isPlaying, let job = downloads[uid], var request = job.request, request.canStageDuringGameplay {
+            if isAutomaticDownload(uid: uid), let game = games.first(where: { $0.id == uid }) {
+                request.install = game.install
+                if let latest = availableUpdate(for: game)?.latest { request.target = latest }
+                else if job.request?.install.buildConfig != game.install.buildConfig { request.target = nil }
+            }
+            guard job.enableGameplayContinuation(updating: request) else { return }
+        } else if isAutomaticDownload(uid: uid), let job = downloads[uid], let game = games.first(where: { $0.id == uid }) {
             let installChanged = job.request?.install != game.install
             let liveBuildChanged = availableUpdate(for: game).map { $0.latest.buildConfig != job.request?.target?.buildConfig } ?? false
             if installChanged || liveBuildChanged {
@@ -1782,7 +1804,8 @@ final class AppModel {
     }
 
     func canPlay(_ game: Game) -> Bool {
-        !isPreparingToQuit && game.isSupported && !isRunning(game) && (!isBusy(game) || canPlayDuringDownload(game)) && !isSigningIn &&
+        !(isNativeWoW(game) && downloadQueue.wowPlayGate.isApplying) &&
+            !isPreparingToQuit && game.isSupported && !isRunning(game) && (!isBusy(game) || canPlayDuringDownload(game)) && !isSigningIn &&
             // WoW editions share one launch preference slot. Other games
             // can start while a WoW client consumes its handoff.
             !(isNativeWoW(game) && (isFindingWoWAccounts || games.contains { isNativeWoW($0) && phases[$0.id] == .launching }))
@@ -1818,7 +1841,7 @@ final class AppModel {
                 // already began, let its checkpoint and build records finish.
                 let folder = Self.folderKey(game.install.installPath)
                 let jobs = downloads.values.filter {
-                    $0.request.map { Self.folderKey($0.install.installPath) == folder } == true && ($0.canPause || $0.state == .pausing)
+                    !$0.continuesDuringGameplay && $0.request.map { Self.folderKey($0.install.installPath) == folder } == true && ($0.canPause || $0.state == .pausing)
                 }
                 for job in jobs { job.pauseForGameplay() }
                 for job in jobs { await job.waitUntilStopped() }
@@ -1921,7 +1944,12 @@ final class AppModel {
                     return
                 }
                 let launchedAt = Date()
-                let pid = try await GameLauncher.launch(plan, token: token, gameName: game.displayName)
+                let pid: Int32
+                if monitorsWoW {
+                    pid = try await downloadQueue.wowPlayGate.launch {
+                        try await GameLauncher.launch(plan, token: token, gameName: game.displayName)
+                    }
+                } else { pid = try await GameLauncher.launch(plan, token: token, gameName: game.displayName) }
                 if monitorsWoW, signIn.saved {
                     observeWoWLogin(pid: pid, game: game, plan: plan, token: token, usedCache: usedCache)
                 } else if isHearthstone {
@@ -1965,7 +1993,10 @@ final class AppModel {
         let root = URL(fileURLWithPath: game.install.installPath)
         phases[game.id] = .updating(nil)
         do {
-            try await Task.detached(priority: .userInitiated) { try GameLauncher.recoverWoWUpdate(at: root) }.value
+            let repair: @Sendable () async throws -> Void = {
+                try await Task.detached(priority: .userInitiated) { try GameLauncher.recoverWoWUpdate(at: root) }.value
+            }
+            try await downloadQueue.wowPlayGate.whileApplying(repair)
             phases[game.id] = .idle
             reload()
         } catch {

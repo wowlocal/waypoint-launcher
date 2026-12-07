@@ -116,6 +116,8 @@ final class DownloadDetailsView: NSStackView {
 
 func downloadDetails(_ progress: UpdateProgress?, bytesPerSecond: Double?, status: String) -> String {
     guard let progress else { return status }
+    if progress.stage == .waitingForGame { return "The update installs when the game and Battle.net have closed." }
+    if progress.stage == .waitingForStorage { return "Waiting for another update to finish using the game folder." }
     if progress.isChecking { return "Checking files… \(Int(progress.fraction * 100))%" }
     // A fixed unit makes small advances visible even in a large download.
     let done = (Double(progress.completedBytes) / 1_000_000).formatted(.number.precision(.fractionLength(2)))

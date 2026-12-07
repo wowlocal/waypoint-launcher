@@ -313,3 +313,164 @@ func offlineRepairPreservesAnUnjournaledTailReferencedByAnIndex() throws {
     try baseline.validate(root: root, storage: live)
     #expect(try StoredKeys.load(live)?.contains(item.key) == false)
 }
+
+/// Copy and ad-hoc sign the system sleeper so proc_pidpath identifies this
+/// disposable WoW bundle. A symlink would identify /bin/sleep instead.
+private func startSiblingClient(in root: URL) throws -> Process {
+    let exe = root.appendingPathComponent("_forever_/World of Warcraft.app/Contents/MacOS/World of Warcraft")
+    let fm = FileManager.default
+    try fm.createDirectory(at: exe.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try fm.copyItem(at: URL(fileURLWithPath: "/bin/sleep"), to: exe)
+    let sign = Process()
+    sign.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+    sign.arguments = ["--force", "--sign", "-", exe.path]
+    try sign.run()
+    sign.waitUntilExit()
+    try #require(sign.terminationStatus == 0)
+    let child = Process()
+    child.executableURL = exe
+    child.arguments = ["45"]
+    try child.run()
+    return child
+}
+
+@Test(.enabled(if: (try? BattleNet.ensureNotRunning()) != nil))
+func explicitWoWResumeStagesUnderALiveSiblingAndAppliesOnExit() async throws {
+    let server = try DownloadServer()
+    defer { server.stop() }
+    let root = server.directory.appendingPathComponent("Shared")
+    let live = try existingWoWStorage(root)
+    let baseline = try WoWStorageUpdate.Baseline(root: root, storage: live)
+    let blob = wowBlob(2), item = wowItem(blob)
+    let fixtures = server.directory.appendingPathComponent("fixtures")
+    try FileManager.default.createDirectory(at: fixtures, withIntermediateDirectories: true)
+    try blob.write(to: fixtures.appendingPathComponent(item.key.hex))
+    try Data().write(to: server.directory.appendingPathComponent("release"))
+    let client = server.client(["fixtures"])
+    defer { client.session.invalidateAndCancel() }
+    let (installer, plan) = try makeWoWPlan(root, client: client, items: [item])
+    let sibling = try startSiblingClient(in: root)
+    defer { if sibling.isRunning { sibling.terminate() } }
+    func run(_ events: AsyncStream<UpdateProgress.Stage>.Continuation) async throws {
+        defer { events.finish() }
+        try await WoWStorageUpdate.$allowsWaiting.withValue(true) {
+            try await installer.apply(plan) { if let stage = $0.stage { events.yield(stage) } }
+        }
+    }
+    let (stages, events) = AsyncStream<UpdateProgress.Stage>.makeStream()
+    let first = Task { try await run(events) }
+    defer { first.cancel() }
+    var seen = stages.makeAsyncIterator()
+    #expect(await seen.next() == .waitingForGame)
+    try baseline.validate(root: root, storage: live)
+    try WoWStorageUpdate.launchLock(root: root).release()
+    // Quit Waypoint while the client remains open; the staged blob survives.
+    first.cancel()
+    await #expect(throws: CancellationError.self) { try await first.value }
+    let requests = try server.requests().count
+    #expect(requests == 1)
+    let (nextStages, nextEvents) = AsyncStream<UpdateProgress.Stage>.makeStream()
+    let restored = Task { try await run(nextEvents) }
+    defer { restored.cancel() }
+    var afterRestore = nextStages.makeAsyncIterator()
+    #expect(await afterRestore.next() == .waitingForGame)
+    try baseline.validate(root: root, storage: live)
+    // Launch Services can hold the spawn gate longer than one second.
+    let handoff = try WoWStorageUpdate.launchLock(root: root)
+    defer { handoff.release() }
+    sibling.terminate()
+    try await Task.sleep(for: .milliseconds(1200))
+    try baseline.validate(root: root, storage: live)
+    handoff.release()
+    try await restored.value
+    #expect(try server.requests().count == requests)
+    #expect(try StoredKeys.load(live)?.contains(item.key) == true)
+    #expect(try !CASC.inspectStructure(live, checkOverlaps: true).isDamaged)
+}
+
+@Test @MainActor func onlyExplicitGameplayResumeSurvivesQuitAndManualPauseRevokesIt() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let store = DownloadStore(directory: root)
+    let install = ProductInstall(uid: "wow", productCode: "wow", installPath: root.path)
+    let request = DownloadRequest(kind: .update, install: install)
+    let (running, events) = AsyncStream<Bool>.makeStream()
+    var began = running.makeAsyncIterator()
+    var queue: DownloadQueue? = DownloadQueue(store: store) { _, _ in
+        events.yield(WoWStorageUpdate.allowsWaiting)
+        try await Task.sleep(for: .seconds(30))
+    }
+    try queue!.enqueue(request)
+    let first = Task { [q = queue!] in await q.run(key: request.key) }
+    #expect(await began.next() == false)
+    queue!.pauseForGameplay()
+    #expect(await first.value == .paused)
+    #expect(try store.read(store.file(for: request.key)).continuesDuringGameplay != true)
+    #expect(queue!.jobs[request.key]!.enableGameplayContinuation())
+    let second = Task { [q = queue!] in await q.run(key: request.key) }
+    #expect(await began.next() == true)
+    queue!.pauseForGameplay()
+    #expect(queue!.jobs[request.key]!.state == .running)
+    try await queue!.pauseAll()
+    #expect(await second.value == .paused)
+    queue = nil
+    var restored: DownloadQueue? = DownloadQueue(store: store)
+    #expect(restored!.jobs[request.key]?.pendingGameplayRestore == true)
+    restored!.jobs[request.key]?.pauseByPerson()
+    restored = nil
+    let paused = DownloadQueue(store: store)
+    #expect(paused.jobs[request.key]?.pendingGameplayRestore == false)
+}
+
+@Test @MainActor func allWoWPlayActionsWaitForPublicationIncludingAnInFlightLaunch() async throws {
+    let gate = WoWPlayGate()
+    let (release, latch) = AsyncStream<Void>.makeStream()
+    let (launching, start) = AsyncStream<Void>.makeStream()
+    var began = launching.makeAsyncIterator()
+    let earlierPlay = Task {
+        try await gate.launch {
+            start.yield()
+            for await _ in release {}
+            return 1
+        }
+    }
+    await began.next()
+    let fail: @Sendable () async throws -> Void = { throw CancellationError() }
+    let write = Task { try await gate.whileApplying(fail) }
+    let deadline = ContinuousClock.now + .seconds(5)
+    while !gate.isApplying && ContinuousClock.now < deadline { await Task.yield() }
+    #expect(gate.isApplying)
+    await #expect(throws: LaunchError.self) { try await gate.launch { 2 } }
+    write.cancel()
+    await #expect(throws: CancellationError.self) { try await write.value }
+    #expect(!gate.isApplying)
+    latch.finish()
+    #expect(try await earlierPlay.value == 1)
+    await #expect(throws: CancellationError.self) { try await gate.whileApplying(fail) }
+    #expect(!gate.isApplying)
+    #expect(try await gate.launch { 3 } == 3)
+}
+
+@Test func queuedGameplayUpdateRefusesToReplaceANewerBuild() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    var install = ProductInstall(uid: "wow", productCode: "wow", installPath: root.path)
+    install.buildConfig = "old"
+    install.region = "eu"
+    let request = DownloadRequest(kind: .update, install: install, target: ProductVersion(
+        region: "eu", buildConfig: "target", cdnConfig: "cdn", buildID: 2, name: "2.0"))
+    for build in ["old", "newer", "target"] {
+        try Data("Branch!STRING:0|Active!DEC:1|Build Key!HEX:16|Product!STRING:0|Tags!STRING:0\neu|1|\(build)|wow|OSX deDE text\n".utf8)
+            .write(to: root.appendingPathComponent(".build.info"))
+        switch build {
+        case "old": #expect(try request.needsQueuedUpdate())
+        case "newer": #expect(throws: UpdateError.self) { try request.needsQueuedUpdate() }
+        default:
+            #expect(try !request.needsQueuedUpdate())
+            _ = try existingWoWStorage(root)
+            try WoWStorageUpdate.begin(.files, owner: "wow", root: root)
+            #expect(try request.needsQueuedUpdate())
+        }
+    }
+}

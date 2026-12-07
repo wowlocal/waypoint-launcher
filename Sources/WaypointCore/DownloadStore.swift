@@ -86,7 +86,7 @@ final class DownloadLease {
 }
 
 /// Owned by one live job while it is displayed, including while paused.
-final class DownloadCheckpoint {
+@MainActor final class DownloadCheckpoint {
     var record: UnfinishedDownload
     let store: DownloadStore
     private let lease: DownloadLease

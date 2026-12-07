@@ -1036,6 +1036,8 @@ private func layOutRow(_ row: NSStackView, in cell: NSView, icon: NSView, text: 
 private func progressDescription(_ progress: UpdateProgress?, waiting: String) -> String {
     guard let progress else { return waiting }
     // Verify Files reading what's there: how far, not how much downloaded.
+    if progress.stage == .waitingForGame { return "Waiting to install update…" }
+    if progress.stage == .waitingForStorage { return "Waiting for another update…" }
     if progress.stage == .applying { return "Installing update… \(Int(progress.fraction * 100))%" }
     if progress.isChecking { return "Checking files… \(Int(progress.fraction * 100))%" }
     let done = ByteCountFormatter.string(fromByteCount: Int64(progress.completedBytes), countStyle: .file)

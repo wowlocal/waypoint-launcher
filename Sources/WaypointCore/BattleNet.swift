@@ -55,6 +55,20 @@ public enum BattleNet {
             recheck()
         }
 
+        static func waitForBattleNet() async throws {
+            try await wait(firstBlocker: { RunningProcesses.executables().first { BattleNet.kind(ofExecutable: $0.path) != nil }?.pid },
+                           stillBlocks: { RunningProcesses.executablePath(of: $0).flatMap(BattleNet.kind(ofExecutable:)) != nil })
+        }
+
+        static func wait(firstBlocker: @escaping @Sendable () -> pid_t?, stillBlocks: @escaping @Sendable (pid_t) -> Bool) async throws {
+            try Task.checkCancellation()
+            let (events, continuation) = AsyncStream<Void>.makeStream()
+            let observer = ExitWait(firstBlocker: firstBlocker, stillBlocks: stillBlocks) { continuation.finish() }
+            defer { observer.cancel() }
+            for await _ in events {}
+            try Task.checkCancellation()
+        }
+
         public func cancel() {
             whenClear = nil
             source?.cancel()
@@ -83,7 +97,9 @@ public enum BattleNet {
                 // The original PID can exit or be reused between the snapshot
                 // and registration. Check its executable once the watch is armed.
                 watch.setRegistrationHandler { [stillBlocks] in
-                    if !stillBlocks(pid) { changed() }
+                    Task.detached(priority: .utility) {
+                        if !stillBlocks(pid) { await MainActor.run { changed() } }
+                    }
                 }
                 watch.setEventHandler(handler: changed)
                 source = watch

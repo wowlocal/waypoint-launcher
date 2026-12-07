@@ -33,12 +33,14 @@ public enum LaunchError: Error, CustomStringConvertible {
     case spawnFailed(String, Error)
     case unfinishedUpdate(String)
     case recoverableWoWUpdate
+    case applyingWoWUpdate
 
     public var description: String {
         switch self {
         case .notInstalled(let name): "\(name): game files not found"
         case .intelOnly(let name): "\(name) only ships an Intel build and needs Rosetta"
         case .unsupported(let name): "\(name) is not supported yet"
+        case .applyingWoWUpdate: "Wait for the WoW update to finish installing, then click Play."
         case .recoverableWoWUpdate: "An interrupted WoW update left shared game data unfinished. Choose Repair Game Data in Waypoint, or finish the update."
         case .unfinishedUpdate(let name): "Finish the update for \(name) before playing. Choose Update, Resume, or Verify Files for that edition."
         case .spawnFailed(let name, let error): "Could not start \(name): \(error.localizedDescription)"

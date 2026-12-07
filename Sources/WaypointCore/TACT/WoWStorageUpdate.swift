@@ -5,6 +5,15 @@ import Foundation
 /// All editions using this physical CASC directory share a launch/commit gate,
 /// including installs whose Data folders are symlinks. flock follows the inode.
 enum WoWStorageUpdate {
+    @TaskLocal static var allowsWaiting = false
+    @TaskLocal static var validateDestination: (@Sendable () throws -> Void)?
+    @TaskLocal static var playGate: WoWPlayGate?
+
+    static func whileApplying(_ operation: () async throws -> Void) async throws {
+        if let playGate { try await playGate.whileApplying(operation) }
+        else { try await operation() }
+    }
+
     static func storage(in root: URL) -> URL {
         root.appendingPathComponent("Data/data", isDirectory: true).resolvingSymlinksInPath()
     }
@@ -14,7 +23,7 @@ enum WoWStorageUpdate {
     }
 
     enum Phase: String, Codable { case storage, files }
-    private struct Location: Codable, Equatable {
+    struct Location: Codable, Equatable, Sendable {
         let volume: String
         let inode: ino_t
         init(_ url: URL) throws {
@@ -160,18 +169,84 @@ enum WoWStorageUpdate {
 
     /// The client uses its own location to find Data. Two independently named
     /// roots can point at the same store. Only resolve paths for actual WoW clients.
-    static func ensureIdle(root: URL) throws {
+    private static func gameMatcher(root: URL) -> @Sendable (pid_t, String) -> Bool {
         let directory = RunningProcesses.kernelPath(of: storage(in: root))
         let prefix = (RunningProcesses.kernelPath(of: root) ?? root.resolvingSymlinksInPath().path) + "/"
-        for process in RunningProcesses.executables() {
-            if process.pid != getpid(), process.path.hasPrefix(prefix) { throw UpdateError.gameRunning }
-            guard process.path.contains("World of Warcraft"), let bundle = process.path.range(of: ".app/Contents/MacOS/") else { continue }
-            let flavor = URL(fileURLWithPath: String(process.path[..<bundle.lowerBound])).deletingLastPathComponent()
-            if let directory, RunningProcesses.kernelPath(of: storage(in: flavor.deletingLastPathComponent())) == directory {
-                throw UpdateError.gameRunning
+        return { pid, path in
+            if pid != getpid(), path.hasPrefix(prefix) { return true }
+            guard path.contains("World of Warcraft"), let bundle = path.range(of: ".app/Contents/MacOS/") else { return false }
+            let flavor = URL(fileURLWithPath: String(path[..<bundle.lowerBound])).deletingLastPathComponent()
+            return directory != nil && RunningProcesses.kernelPath(of: storage(in: flavor.deletingLastPathComponent())) == directory
+        }
+    }
+
+    static func ensureIdle(root: URL) throws {
+        let matches = gameMatcher(root: root)
+        if RunningProcesses.executables().contains(where: { matches($0.pid, $0.path) }) { throw UpdateError.gameRunning }
+        try BattleNet.ensureNotRunning()
+    }
+
+    /// The existing process exit observer also handles PID reuse and exec.
+    /// No polling or storage lock while a client is running.
+    static func waitUntilIdle(root: URL, waiting: @Sendable () -> Void) async throws {
+        let game = gameMatcher(root: root)
+        let blocks: @Sendable (pid_t, String) -> Bool = { game($0, $1) || BattleNet.kind(ofExecutable: $1) != nil }
+        let first: @Sendable () -> pid_t? = { RunningProcesses.executables().first { blocks($0.pid, $0.path) }?.pid }
+        guard first() != nil else { return }
+        waiting()
+        try await BattleNet.ExitWait.wait(firstBlocker: first, stillBlocks: { pid in
+            RunningProcesses.executablePath(of: pid).map { blocks(pid, $0) } ?? false
+        })
+    }
+
+    /// A busy flock has no exit notification: its owner can be a CLI or a
+    /// short-lived launch. Back off only while this requested job contends.
+    /// If a client is holding up publication, sleep on its exit instead.
+    static func acquireWhenAvailable(root: URL, progress: @Sendable () -> Void,
+                                     acquire: () throws -> StorageLock) async throws -> StorageLock {
+        var delay = 100
+        while true {
+            try Task.checkCancellation()
+            try validateDestination?()
+            do { return try acquire() }
+            catch UpdateError.storageBusy {
+                progress()
+                try await waitUntilIdle(root: root, waiting: {})
+                try await Task.sleep(for: .milliseconds(delay))
+                delay = min(delay * 2, 2000)
             }
         }
-        try BattleNet.ensureNotRunning()
+    }
+
+    /// Recheck after acquiring the same gate used by launch. A new client
+    /// might have started just as the previously observed one exited.
+    static func publish(root: URL, waiting: @Sendable () -> Void,
+                        operation: () async throws -> Void) async throws {
+        while true {
+            if allowsWaiting { try await waitUntilIdle(root: root, waiting: waiting) }
+            try Task.checkCancellation()
+            var started = false
+            do {
+                try await whileApplying {
+                    try Task.checkCancellation()
+                    try validateDestination?()
+                    let gate = try lock(root: root)
+                    defer { gate.release() }
+                    try ensureIdle(root: root)
+                    started = true
+                    try await operation()
+                }
+                return
+            } catch UpdateError.storageBusy where allowsWaiting && !started {
+                waiting()
+                let available = try await acquireWhenAvailable(root: root, progress: {}) { try lock(root: root) }
+                available.release()
+            } catch UpdateError.gameRunning where allowsWaiting && !started {
+                continue
+            } catch UpdateError.battleNetRunning where allowsWaiting && !started {
+                continue
+            }
+        }
     }
 
     struct Baseline: Sendable, Equatable {
@@ -217,7 +292,7 @@ enum WoWStorageUpdate {
         }
 
         func validate(root: URL, storage: URL) throws {
-            guard try self == Baseline(root: root, storage: storage) else { throw UpdateError.storageChanged }
+            guard try self == Baseline(root: root, storage: storage) else { throw UpdateError.storageBaselineChanged }
         }
     }
 }
