@@ -41,12 +41,51 @@ case "check-tokens":
 
 case "plan":
     // Dry run: shows how a game would be started, touches nothing.
-    guard args.count == 2 else { fail("usage: waypoint-cli plan <uid>") }
-    guard let game = GameLibrary().games().first(where: { $0.install.uid == args[1] }) else { fail("no game with uid \(args[1])") }
+    let planArgs = Array(args.dropFirst())
+    let useMach9 = planArgs.contains("--mach9")
+    let positional = planArgs.filter { $0 != "--mach9" }
+    guard positional.count == 1 else { fail("usage: waypoint-cli plan <uid> [--mach9]") }
+    let matches = GameLibrary().games().filter { $0.id == positional[0] || $0.install.uid == positional[0] }
+    let game: Game
+    if useMach9 {
+        guard let windows = matches.first(where: { $0.install.platform == .windows }) else {
+            fail(matches.isEmpty ? "no game with uid \(positional[0])"
+                 : "Windows edition of \(positional[0]) is not installed")
+        }
+        game = windows
+    } else {
+        guard let matched = matches.first else { fail("no game with uid \(positional[0])") }
+        game = matched
+    }
     do {
-        let plan = try GameLauncher.plan(for: game)
+        let installedApp = URL(fileURLWithPath: "/Applications/Waypoint.app")
+        let capabilities = WindowsRuntimeCapabilities.detect(in: Bundle.main.bundleIdentifier == nil ? installedApp : nil)
+        let defaults = UserDefaults(suiteName: "dev.waypoint.launcher") ?? .standard
+        let engine: WindowsEngine
+        if game.install.platform == .windows {
+            guard let title = WindowsTitle.forInstall(game.install) else {
+                fail("\(LaunchError.unsupported(game.displayName))")
+            }
+            if useMach9 {
+                engine = .mach9
+            } else if let resolved = capabilities.effectiveEngine(for: title, preferences: WindowsEnginePreferences.load(from: defaults)) {
+                engine = resolved
+            } else {
+                fail(title.unavailableReason(for: .wine, windowsResources: capabilities.windowsResources,
+                                             bridgeResources: capabilities.bridgeResources,
+                                             graphicsResources: capabilities.graphicsResources)
+                     ?? "Windows support is unavailable for \(game.displayName) on this Mac")
+            }
+        } else {
+            engine = .wine
+        }
+        let plan = try GameLauncher.plan(for: game, windowsEngine: engine,
+                                         windowsResources: capabilities.windowsResources,
+                                         windowsBridge: capabilities.bridgeResources,
+                                         windowsGraphics: capabilities.graphicsResources)
         print("executable: \(plan.executable.path)")
         print("arguments:  \(plan.arguments.joined(separator: " "))")
+        if plan.isWindows { print("engine:     \(engine.rawValue)") }
         if let app = plan.applicationToOpen { print("application: \(app.path)") }
         else { print("cwd:        \(plan.workingDirectory.path)") }
         print("prefs:      net.battle \"Launch Options/\(plan.codename)/{WEB_TOKEN,REGION=\(plan.region.launchOptionValue)\(plan.locale.map { ",LOCALE=\($0)" } ?? "")}\"")
@@ -128,7 +167,7 @@ case "storage-check":
     } catch { fail("\(error)") }
 
 default:
-    fail("usage: waypoint-cli [list | catalog [--refresh] | plan <uid> | check-tokens [GAMEKEY…] | check-updates | update <uid> [--path root] [--state file] [--verify] [--language xxXX [--speech xxXX]] [--dry-run] | cleanup <uid> [--path root] [--state file] [--dry-run [--without product]] | fetch <uid> <regex> <dir> | install <uid> <dir> [options] | launch <uid> [--state file] [--dry-run] | logs [options] | repair-install-metadata | diagnose | recover-wow-update <WoW install root> | storage-check <Data/data> [--repair]]")
+    fail("usage: waypoint-cli [list | catalog [--refresh] | plan <uid> [--mach9] | check-tokens [GAMEKEY…] | check-updates | update <uid> [--path root] [--state file] [--verify] [--language xxXX [--speech xxXX]] [--dry-run] | cleanup <uid> [--path root] [--state file] [--dry-run [--without product]] | fetch <uid> <regex> <dir> | install <uid> <dir> [options] | launch <uid> [--state file] [--dry-run] | logs [options] | repair-install-metadata | diagnose | recover-wow-update <WoW install root> | storage-check <Data/data> [--repair]]")
 }
 
 Diagnostics.shared.flush()

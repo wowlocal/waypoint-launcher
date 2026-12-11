@@ -50,22 +50,36 @@ public enum LaunchError: Error, CustomStringConvertible {
 
 public enum GameLauncher {
     public static func plan(for game: Game, region override: Region? = nil,
-                            display: WindowsDisplay? = nil, windowsResources: URL? = WindowsRuntime.resources,
+                            display: WindowsDisplay? = nil,
+                            windowsEngine: WindowsEngine = .wine,
+                            windowsResources: URL? = WindowsRuntime.resources,
                             windowsBridge: URL? = WindowsRuntime.bridgeResources,
                             windowsGraphics: URL? = WindowsGraphics.resources) throws -> LaunchPlan {
         if game.install.platform == .windows {
             guard let title = WindowsTitle.forInstall(game.install), title.isEnabled else { throw LaunchError.unsupported(game.displayName) }
             guard game.isInstalled else { throw LaunchError.notInstalled(game.displayName) }
+            let root = URL(fileURLWithPath: game.install.installPath, isDirectory: true)
+            let region = override ?? game.install.region.flatMap(Region.init(rawValue:)) ?? .us
+            let locale = game.install.tagString.flatMap(TagLanguages.text(in:)) ?? game.install.textLanguage
+            if windowsEngine == .mach9 {
+                guard let release = Mach9Release.forHost() else { throw WindowsRuntime.Failure.unsupportedMach9Host }
+                guard let bridge = windowsBridge, WindowsBridge.supports(title, in: bridge) else {
+                    throw WindowsRuntime.Failure.unavailable
+                }
+                let wine = WindowsRuntime.support.appendingPathComponent("Runtimes/\(release.cacheDirectoryName)/bin/wine")
+                return LaunchPlan(executable: wine,
+                    arguments: [bridge.appendingPathComponent("waypoint-launch-options.exe").path],
+                    workingDirectory: root, codename: title.codename, region: region, locale: locale,
+                    windows: WindowsLaunchTarget(install: game.install, resources: windowsResources, display: display,
+                        bridgeResources: bridge, graphicsResources: nil, engine: .mach9, mach9Release: release))
+            }
             guard Rosetta.isInstalled else { throw LaunchError.intelOnly(game.displayName) }
             guard let resources = windowsResources else { throw WindowsHeroes.Failure.unavailable }
-            let root = URL(fileURLWithPath: game.install.installPath, isDirectory: true)
             return LaunchPlan(executable: resources.appendingPathComponent("wine/bin/wine"),
                 arguments: [resources.appendingPathComponent("waypoint-launch-options.exe").path],
-                workingDirectory: root, codename: title.codename,
-                region: override ?? game.install.region.flatMap(Region.init(rawValue:)) ?? .us,
-                locale: game.install.tagString.flatMap(TagLanguages.text(in:)) ?? game.install.textLanguage,
+                workingDirectory: root, codename: title.codename, region: region, locale: locale,
                 windows: WindowsLaunchTarget(install: game.install, resources: resources, display: display,
-                    bridgeResources: windowsBridge, graphicsResources: windowsGraphics))
+                    bridgeResources: windowsBridge, graphicsResources: windowsGraphics, engine: .wine))
         }
         return try nativePlan(for: game, product: InstallableProduct.forProduct(game.install.productCode), region: override)
     }
@@ -166,7 +180,15 @@ public enum GameLauncher {
                                      session: WindowsGameSession, gameName: String) async throws -> Int32 {
         guard let target = plan.windows, await session.matches(target) else { throw LaunchError.unsupported(gameName) }
         let pid = try await session.launch(token: token, region: plan.region, locale: plan.locale)
-        Log.notice(.launch, "spawned", nil, ["game": gameName, "pid": pid, "platform": "windows", "backend": WindowsTitle.forInstall(target.install)?.backend.rawValue ?? "unknown"])
+        let title = WindowsTitle.forInstall(target.install)
+        let backend: String
+        if target.engine == .mach9 {
+            backend = (title == .heroes || title == .overwatch) ? "mach9-dxmt" : "mach9-vkd3d-proton"
+        } else {
+            backend = title?.backend.rawValue ?? "unknown"
+        }
+        Log.notice(.launch, "spawned", nil, ["game": gameName, "pid": pid, "platform": "windows",
+                                             "engine": target.engine.rawValue, "backend": backend])
         return pid
     }
 }

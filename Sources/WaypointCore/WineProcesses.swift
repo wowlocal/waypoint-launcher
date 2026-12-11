@@ -41,6 +41,28 @@ public enum WineProcesses {
         matching(in: nil, runtime: runtimeCache, names: ["heroesofthestorm_x64.exe", "heroesswitcher_x64.exe"])
     }
 
+    /// Identifies which Waypoint-managed Windows engine owns `pid` from its
+    /// executable path inside `Runtimes/`, or `nil` if unknown.
+    public static func engine(for pid: Int32, runtimeCache: URL? = nil) -> WindowsEngine? {
+        var buffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let length = proc_pidpath(pid, &buffer, UInt32(buffer.count))
+        guard length > 0 else { return nil }
+        let path = String(decoding: buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+        let cache = runtimeCache ?? WindowsRuntime.support.appendingPathComponent("Runtimes")
+        return engine(forExecutablePath: path, runtimeCache: cache)
+    }
+
+    static func engine(forExecutablePath path: String, runtimeCache: URL) -> WindowsEngine? {
+        guard isLoader(path) else { return nil }
+        let base = runtimeCache.resolvingSymlinksInPath().standardizedFileURL.path + "/"
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().standardizedFileURL.path
+        guard resolved.hasPrefix(base) else { return nil }
+        let component = resolved.dropFirst(base.count).prefix { $0 != "/" }
+        if component.hasPrefix("mach9-") { return .mach9 }
+        if component.hasPrefix("heroes-") || component.hasPrefix("d3dmetal-") { return .wine }
+        return nil
+    }
+
     private static func matching(in directory: URL?, runtime: URL?, names: Set<String>,
                                  processes: [(pid: pid_t, path: String)]? = nil) -> [Int32] {
         let root = directory?.resolvingSymlinksInPath().standardizedFileURL.path

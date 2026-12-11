@@ -13,7 +13,7 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
         case installable(InstallableRowState)
         case availableHeader(count: Int, expanded: Bool)
         /// `key`: the uid its install would have.
-        case available(InstallableProduct, key: String, picture: URL?, icon: URL?)
+        case available(InstallableProduct, key: String, windowsEngine: WindowsEngine?, picture: URL?, icon: URL?)
 
         /// The same for a game while it is offered, being installed and
         /// installed, so its row moves from one place to the next rather
@@ -23,7 +23,7 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
             case .game(let row): "title \(row.game.id)"
             case .installable(let row): "title \(row.uid)"
             case .availableHeader: "available header"
-            case .available(_, let key, _, _): "title \(key)"
+            case .available(_, let key, _, _, _): "title \(key)"
             }
         }
 
@@ -217,7 +217,10 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
                 rows.append(.installable(InstallableRowState(product, phase: phase, model: model)))
             } else {
                 let artwork = model.artwork(productCode: product.productCode)
-                available.append(.available(product, key: model.installKey(for: product), picture: artwork.picture, icon: artwork.icon))
+                let platform = model.shownPlatform(for: product)
+                let engine = platform == .windows ? product.windowsTitle.flatMap { model.windowsEngine(for: $0) } : nil
+                available.append(.available(product, key: model.installKey(for: product), windowsEngine: engine,
+                                            picture: artwork.picture, icon: artwork.icon))
             }
         }
         // Under the installed ones: the one place to install from. Open
@@ -363,9 +366,9 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
                 self.showsAvailableGames = !expanded
                 self.render()
             }
-        case .available(let product, _, let picture, let icon):
+        case .available(let product, _, let engine, let picture, let icon):
             let cell = view as? AvailableGameCell
-            cell?.configure(product, platform: model.shownPlatform(for: product), picture: picture, icon: icon)
+            cell?.configure(product, platform: model.shownPlatform(for: product), windowsEngine: engine, picture: picture, icon: icon)
             cell?.install = { [weak self] in self?.install(product) }
         }
     }

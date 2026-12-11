@@ -16,7 +16,10 @@
 #   WINDOWS_RUNTIME signed download descriptor directory (default:
 #                  build/windows-runtime-release/distribution if present).
 #                  A staged full runtime remains supported for local builds.
-#                  Set to "none" to omit Windows HotS support.
+#                  Set to "none" to omit Windows runtime support.
+#   WINDOWS_BRIDGE optional prebuilt WindowsBridge directory (manifest.json +
+#                  waypoint-launch-options.exe) for local Mach9 builds without
+#                  lld-link or a staged Rosetta Wine runtime.
 #   WINDOWS_EXPERIMENTAL=1 isolates a development build with a separate
 #                  bundle identifier and no public update feed. Public Windows
 #                  Overwatch and Diablo profiles retain Preview labels.
@@ -47,6 +50,15 @@ channel="${CHANNEL:-stable}"
 [[ "$channel" == "stable" || "$channel" == "tip" ]] || { print -u2 "CHANNEL must be stable or tip"; exit 1 }
 if [[ "$channel" == "tip" && "$feed" == "https://storage.yandexcloud.net/macos-releases/waypoint/appcast.xml" ]]; then
     print -u2 "Tip builds cannot use the release feed"
+    exit 1
+fi
+windows_runtime="${WINDOWS_RUNTIME:-build/windows-runtime-release/distribution}"
+if [[ -n "${WINDOWS_BRIDGE:-}" && "$identity" != "-" ]]; then
+    print -u2 "WINDOWS_BRIDGE is only supported for ad-hoc local builds; signed builds compile the bridge from source"
+    exit 1
+fi
+if [[ "$windows_runtime" == "none" && -n "${WINDOWS_BRIDGE:-}" ]]; then
+    print -u2 "Cannot combine WINDOWS_RUNTIME=none with WINDOWS_BRIDGE"
     exit 1
 fi
 # Public half of the EdDSA key that signs updates; the private half lives in
@@ -127,7 +139,6 @@ sign() {
 sign "$sparkle/Versions/B/Autoupdate"
 sign "$sparkle/Versions/B/Updater.app"
 sign "$sparkle"
-windows_runtime="${WINDOWS_RUNTIME:-build/windows-runtime-release/distribution}"
 if [[ "$windows_runtime" != "none" && -f "$windows_runtime/distribution.json" ]]; then
     mkdir -p "$app/Contents/Resources/WindowsRuntime"
     cp "$windows_runtime/distribution.json" "$app/Contents/Resources/WindowsRuntime/distribution.json"
@@ -140,16 +151,38 @@ elif [[ -n "${WINDOWS_RUNTIME:-}" && "$windows_runtime" != "none" ]]; then
     print -u2 "Windows runtime not found: $windows_runtime"
     exit 1
 fi
+has_windows_runtime=0
 if [[ -d "$app/Contents/SharedSupport/Windows" || -d "$app/Contents/Resources/WindowsRuntime" ]]; then
-    # The per-title bridge is small and independent of the cached Wine engine.
-    scripts/build-windows-helper.sh build/windows-bridge --titles
-    mkdir -p "$app/Contents/Resources/WindowsBridge"
-    cp build/windows-bridge/waypoint-launch-options.exe "$app/Contents/Resources/WindowsBridge/"
-    python3 - "$app/Contents/Resources/WindowsBridge" <<'PYBRIDGE'
+    has_windows_runtime=1
+fi
+install_windows_bridge() {
+    if [[ -n "${WINDOWS_BRIDGE:-}" ]]; then
+        [[ -f "$WINDOWS_BRIDGE/manifest.json" && -f "$WINDOWS_BRIDGE/waypoint-launch-options.exe" ]] \
+            || { print -u2 "Windows bridge not found: $WINDOWS_BRIDGE"; exit 1 }
+        python3 - "$WINDOWS_BRIDGE" <<'PYCHECKBRIDGE'
+import hashlib,json,pathlib,sys
+p=pathlib.Path(sys.argv[1]);m=json.loads((p/"manifest.json").read_text())
+assert m.get("schema")==2, "Unexpected WindowsBridge schema"
+assert hashlib.sha256((p/"waypoint-launch-options.exe").read_bytes()).hexdigest()==m["sha256"], "WindowsBridge checksum mismatch"
+if "titles" in m:
+    assert isinstance(m["titles"], list) and m["titles"] and all(isinstance(t, str) for t in m["titles"]), "Invalid WindowsBridge titles list"
+PYCHECKBRIDGE
+        mkdir -p "$app/Contents/Resources/WindowsBridge"
+        cp "$WINDOWS_BRIDGE/manifest.json" "$WINDOWS_BRIDGE/waypoint-launch-options.exe" "$app/Contents/Resources/WindowsBridge/"
+    else
+        scripts/build-windows-helper.sh build/windows-bridge --titles
+        mkdir -p "$app/Contents/Resources/WindowsBridge"
+        cp build/windows-bridge/waypoint-launch-options.exe "$app/Contents/Resources/WindowsBridge/"
+        python3 - "$app/Contents/Resources/WindowsBridge" <<'PYBRIDGE'
 import hashlib,json,pathlib,sys
 p=pathlib.Path(sys.argv[1]);h=hashlib.sha256((p/"waypoint-launch-options.exe").read_bytes()).hexdigest()
-(p/"manifest.json").write_text(json.dumps({"schema":2,"sha256":h},indent=2)+"\n")
+(p/"manifest.json").write_text(json.dumps({"schema":2,"sha256":h,"titles":["hero","pro","osi","fenris"]},indent=2)+"\n")
 PYBRIDGE
+    fi
+}
+if (( has_windows_runtime )); then
+    # The per-title bridge is small and independent of the cached Wine engine.
+    install_windows_bridge
     python3 - <<'PYGRAPHICS'
 import hashlib,json,pathlib
 p=pathlib.Path("Resources/WindowsGraphics")
@@ -159,6 +192,10 @@ assert hashlib.sha256((p/"License.rtf").read_bytes()).hexdigest()==m["files"]["L
 PYGRAPHICS
     mkdir -p "$app/Contents/Resources/WindowsGraphics"
     cp Resources/WindowsGraphics/manifest.json Resources/WindowsGraphics/License.rtf "$app/Contents/Resources/WindowsGraphics/"
+elif [[ "$windows_runtime" != "none" ]] && { [[ -n "${WINDOWS_BRIDGE:-}" ]] || command -v lld-link >/dev/null 2>&1; }; then
+    install_windows_bridge
+fi
+if (( has_windows_runtime )) || [[ -d "$app/Contents/Resources/WindowsBridge" ]]; then
     sign --entitlements tools/wine-runtime/waypoint.entitlements "$app"
 else
     sign "$app"

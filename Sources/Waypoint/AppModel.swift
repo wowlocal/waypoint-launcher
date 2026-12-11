@@ -104,7 +104,12 @@ final class AppModel {
     private var pendingHeroesInstall: ProductInstall? {
         downloads.values.compactMap(\.request).first { $0.install.productCode == "hero" }?.install
     }
-    private var heroesPlatform = UserDefaults.standard.string(forKey: "heroesPlatform").flatMap(InstallPlatform.init(rawValue:)) ?? .windows
+    private var heroesPlatform = UserDefaults.standard.string(forKey: "heroesPlatform").flatMap(InstallPlatform.init(rawValue:))
+    private(set) var windowsEngines = WindowsEnginePreferences.load()
+    private(set) var windowsCapabilities = WindowsRuntimeCapabilities(
+        windowsResources: nil, bridgeResources: nil, bridgeTitles: [], graphicsResources: nil, rosettaInstalled: false
+    )
+    @ObservationIgnored private var windowsCapabilitiesTask: Task<Void, Never>?
     @ObservationIgnored private var windowsSessions: [String: WindowsGameSession] = [:]
     @ObservationIgnored private var windowsObservers: [Int32: any DispatchSourceProcess] = [:]
     /// Game uid -> phase, so each row shows its own progress.
@@ -364,6 +369,7 @@ final class AppModel {
         // Until they're scanned (when Waypoint becomes active): which drives
         // are there, from the list of mounted volumes alone.
         library.located = .unscanned(locatedStore.locations())
+        refreshWindowsCapabilities()
         reload()
         rememberEarlierInstallLocations()
         let center = NSWorkspace.shared.notificationCenter
@@ -545,7 +551,9 @@ final class AppModel {
             library.readsOtherDrives = true
             library.located = LocatedGames.scan(library.located.locations)
             let scan = LibraryScan(library)
-            await self?.scannedOffMainThread(scan, located: library.located, revision: revision, afterScans: scans, running: running)
+            let capabilities = WindowsRuntimeCapabilities.detect()
+            await self?.scannedOffMainThread(scan, located: library.located, capabilities: capabilities,
+                                             revision: revision, afterScans: scans, running: running)
         }
     }
 
@@ -554,9 +562,12 @@ final class AppModel {
         while let scan = scanOffMainThread { await scan.value }
     }
 
-    private func scannedOffMainThread(_ scan: LibraryScan, located: LocatedGames.Scan, revision: Int,
+    private func scannedOffMainThread(_ scan: LibraryScan, located: LocatedGames.Scan,
+                                      capabilities: WindowsRuntimeCapabilities, revision: Int,
                                       afterScans scans: Int, running: Int) {
         scanOffMainThread = nil
+        let capabilitiesChanged = capabilities != windowsCapabilities
+        if capabilitiesChanged { windowsCapabilities = capabilities }
         let locatedChanged = revision == locationsRevision && located != library.located
         // A location was remembered or forgotten meanwhile: what this scan
         // found out about the others (a drive ejected) is read again.
@@ -576,6 +587,8 @@ final class AppModel {
         } else if locatedChanged {
             // What was shown meanwhile went by the locations as they were.
             rescan()
+        } else if capabilitiesChanged {
+            reselectHeroesEdition()
         }
         if scansAgain {
             scansAgain = false
@@ -615,7 +628,11 @@ final class AppModel {
             if case .uninstalling = phases[game.id] { all.append(game) }
         }
         let heroes = all.filter { $0.install.uid == "heroes" }
-        let preferred = WindowsHeroes.isAvailable ? heroesPlatform : .macOS
+        let preferred: InstallPlatform = if windowsCapabilities.isAnyEngineAvailable(for: .heroes) {
+            heroesPlatform ?? (recommendsWindowsHeroes ? .windows : .macOS)
+        } else {
+            .macOS
+        }
         let selected = heroes.first { $0.id == pendingHeroesInstall?.key }
             ?? heroes.first { $0.install.platform == preferred } ?? heroes.first
         var addedHeroes = false
@@ -668,12 +685,161 @@ final class AppModel {
         reload()
     }
 
+    private func refreshWindowsCapabilities() {
+        windowsCapabilitiesTask?.cancel()
+        windowsCapabilitiesTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let capabilities = WindowsRuntimeCapabilities.detect()
+            await self?.applyWindowsCapabilities(capabilities)
+        }
+    }
+
+    private func applyWindowsCapabilities(_ capabilities: WindowsRuntimeCapabilities) {
+        guard capabilities != windowsCapabilities else { return }
+        windowsCapabilities = capabilities
+        reselectHeroesEdition()
+    }
+
+    /// Re-evaluates which installed HotS edition is shown from the already
+    /// discovered games without re-scanning disk or advancing `scansShown`.
+    private func reselectHeroesEdition() {
+        let heroes = discoveredGames.filter { $0.install.uid == "heroes" }
+        guard heroes.count > 1 || (heroes.count == 1 && !games.contains(where: { $0.id == heroes[0].id })) else { return }
+        let preferred: InstallPlatform = if windowsCapabilities.isAnyEngineAvailable(for: .heroes) {
+            heroesPlatform ?? (recommendsWindowsHeroes ? .windows : .macOS)
+        } else {
+            .macOS
+        }
+        guard let selected = heroes.first(where: { $0.id == pendingHeroesInstall?.key })
+            ?? heroes.first(where: { $0.install.platform == preferred })
+            ?? heroes.first else { return }
+        guard !games.contains(where: { $0.id == selected.id }) else { return }
+        var updated = games.filter { $0.install.uid != "heroes" }
+        updated.append(selected)
+        games = LibraryOrder.sorted(updated, by: libraryOrder, id: \.install.uid)
+    }
+
+    func windowsEngine(for title: WindowsTitle) -> WindowsEngine? {
+        windowsCapabilities.effectiveEngine(for: title, preferences: windowsEngines)
+    }
+
+    func windowsEngine(for game: Game) -> WindowsEngine? {
+        WindowsTitle.forInstall(game.install).flatMap { windowsEngine(for: $0) }
+    }
+
+    func explicitWindowsEngine(for title: WindowsTitle) -> WindowsEngine? {
+        windowsEngines.explicitOverride(for: title)
+    }
+
+    func stickyWindowsEngine(for title: WindowsTitle) -> WindowsEngine? {
+        windowsEngines.stickyEngine(for: title)
+    }
+
+    func offersWindowsEngineChoice(for title: WindowsTitle) -> Bool {
+        windowsCapabilities.offersChoice(for: title)
+    }
+
+    /// Recommend the Windows edition of HotS by default only when the qualified
+    /// Wine runtime is available; Mach9 remains an explicit opt-in choice.
+    var recommendsWindowsHeroes: Bool {
+        windowsCapabilities.isAvailable(.heroes, for: .wine)
+    }
+
+    var offersWindowsHeroesInstall: Bool {
+        windowsCapabilities.isAnyEngineAvailable(for: .heroes)
+    }
+
+    private func recordWindowsLaunch(_ engine: WindowsEngine, for title: WindowsTitle) {
+        var preferences = windowsEngines
+        preferences.recordLaunch(engine, for: title)
+        guard preferences != windowsEngines else { return }
+        windowsEngines = preferences
+        windowsEngines.save()
+    }
+
+    /// Changes a title's runtime override (`nil` follows the global default).
+    /// When the new choice requires Apple's graphics license, presents the
+    /// license sheet before committing, merges only this title onto the latest
+    /// preferences afterwards, and keeps the previous choice on cancel.
+    @discardableResult
+    func setWindowsEngine(_ choice: WindowsEngine?, for title: WindowsTitle, over window: NSWindow? = nil) async -> Bool {
+        if let choice, !windowsCapabilities.isAvailable(title, for: choice) { return false }
+        var preview = windowsEngines
+        preview.set(choice, for: title)
+        guard let previewResolved = windowsCapabilities.effectiveEngine(for: title, preferences: preview) else { return false }
+        let previous = windowsEngine(for: title)
+        if previewResolved != previous || choice != explicitWindowsEngine(for: title) || stickyWindowsEngine(for: title) != nil {
+            if title.usesAppleGraphics(for: previewResolved) {
+                guard await acceptGraphicsLicense(for: title, engine: previewResolved, over: window) else { return false }
+            }
+        }
+        // Re-read current preferences after awaiting the sheet so concurrent
+        // Settings edits to `defaultEngine` or other titles are preserved.
+        var merged = windowsEngines
+        merged.set(choice, for: title)
+        guard let resolved = windowsCapabilities.effectiveEngine(for: title, preferences: merged) else { return false }
+        if title.usesAppleGraphics(for: resolved), !hasAcceptedGraphicsLicense(for: title, engine: resolved) {
+            guard await acceptGraphicsLicense(for: title, engine: resolved, over: window) else { return false }
+            merged = windowsEngines
+            merged.set(choice, for: title)
+            guard let finalResolved = windowsCapabilities.effectiveEngine(for: title, preferences: merged),
+                  !title.usesAppleGraphics(for: finalResolved) || hasAcceptedGraphicsLicense(for: title, engine: finalResolved) else {
+                return false
+            }
+        }
+        guard merged != windowsEngines else { return true }
+        windowsEngines = merged
+        windowsEngines.save()
+        Log.notice(.app, "windows_engine_changed", nil, ["title": title.rawValue, "choice": choice?.rawValue ?? "default", "engine": resolved.rawValue])
+        return true
+    }
+
+    var usesMach9ByDefault: Bool {
+        windowsEngines.defaultEngine == .mach9
+    }
+
+    /// Updates the global default Windows runtime, preserving explicit per-game
+    /// selections. Switching back to Wine collects Apple's graphics license
+    /// upfront when an installed or installing game following the default needs it.
+    @discardableResult
+    func setUsesMach9ByDefault(_ enabled: Bool, over window: NSWindow? = nil) async -> Bool {
+        let nextDefault: WindowsEngine = enabled ? .mach9 : .wine
+        guard windowsEngines.defaultEngine != nextDefault else { return true }
+        if nextDefault == .wine {
+            let installedTitles = games.compactMap { WindowsTitle.forInstall($0.install) }
+            let pendingTitles = downloads.values.compactMap(\.request)
+                .filter { $0.kind == .install }
+                .compactMap { WindowsTitle.forInstall($0.install) }
+            let needsConsent = (installedTitles + pendingTitles).first { title in
+                windowsEngines.explicitOverride(for: title) == nil
+                    && windowsEngines.stickyEngine(for: title) == nil
+                    && windowsCapabilities.isAvailable(title, for: .wine)
+                    && title.usesAppleGraphics(for: .wine)
+                    && !hasAcceptedGraphicsLicense(for: title, engine: .wine)
+            }
+            if let needsConsent {
+                guard await acceptGraphicsLicense(for: needsConsent, engine: .wine, over: window) else { return false }
+            }
+        }
+        var preferences = windowsEngines
+        preferences.setDefault(nextDefault)
+        guard preferences != windowsEngines else { return true }
+        windowsEngines = preferences
+        windowsEngines.save()
+        Log.notice(.app, "windows_engine_default_changed", nil, ["engine": nextDefault.rawValue])
+        return true
+    }
+
+    /// Shown in Settings only when this Mac can choose between both runtimes.
+    var offersMach9Setting: Bool {
+        windowsCapabilities.offersAnyChoice
+    }
+
     func defaultPlatform(for product: InstallableProduct) -> InstallPlatform {
         if let pending = downloads.values.compactMap(\.request).first(where: { $0.install.uid == product.uid }) {
             return pending.install.platform
         }
         if product.productCode == "hero" {
-            return pendingHeroesInstall?.platform ?? (WindowsHeroes.isAvailable ? .windows : .macOS)
+            return pendingHeroesInstall?.platform ?? (recommendsWindowsHeroes ? .windows : .macOS)
         }
         if product.supportedPlatforms == [.windows] { return .windows }
         return .macOS
@@ -1247,7 +1413,7 @@ final class AppModel {
         }
         return products.filter { product in
             !games.contains { $0.install.uid == product.uid } && !unreadGames.contains(product.uid) &&
-            (downloads[installKey(for: product)] != nil || product.supportedPlatforms != [.windows] || WindowsTitle(rawValue: product.productCode)?.isAvailable == true)
+            (downloads[installKey(for: product)] != nil || product.supportedPlatforms != [.windows] || WindowsTitle(rawValue: product.productCode).map { windowsCapabilities.isAnyEngineAvailable(for: $0) } == true)
         }
     }
 
@@ -1297,24 +1463,40 @@ final class AppModel {
     /// offered there first from now on, once the download starts.
     func install(_ product: InstallableProduct, folder: URL, region: Region, languages: GameLanguages,
                  platform requestedPlatform: InstallPlatform? = nil, remembersFolder: Bool = false,
-                 keepsMacAwake: Bool = false) async {
+                 keepsMacAwake: Bool = false, windowsEngine requestedEngine: WindowsEngine? = nil,
+                 consentWindow: NSWindow? = nil) async -> Bool {
         let volume = await Self.volumeUUID(folder.path)
+        guard !Task.isCancelled else { return false }
         let platform = requestedPlatform ?? defaultPlatform(for: product)
         defer { ProcessMemory.releaseFreed() }
         let uid = platform.installKey(uid: product.uid)
         let folderKey = Self.folderKey(folder.path)
-        guard !isPreparingToQuit, downloads[uid] == nil, !isBusy(uid: uid), !uninstallingFolders.contains(folderKey), !cleaningFolders.contains(folderKey) else { return }
-        guard platform != .windows || acceptGraphicsLicense(for: WindowsTitle(rawValue: product.productCode)) else { return }
+        guard !isPreparingToQuit, downloads[uid] == nil, !isBusy(uid: uid), !uninstallingFolders.contains(folderKey), !cleaningFolders.contains(folderKey) else { return false }
+        if platform == .windows, let title = WindowsTitle(rawValue: product.productCode) {
+            let engine = requestedEngine ?? windowsEngine(for: title) ?? .wine
+            guard await acceptGraphicsLicense(for: title, engine: engine, over: consentWindow) else { return false }
+            guard !Task.isCancelled else { return false }
+            if let requestedEngine, requestedEngine != windowsEngine(for: title) {
+                var preferences = windowsEngines
+                preferences.set(requestedEngine, for: title)
+                windowsEngines = preferences
+                windowsEngines.save()
+                Log.notice(.app, "windows_engine_changed", nil, ["title": title.rawValue, "choice": requestedEngine.rawValue, "engine": requestedEngine.rawValue])
+            }
+        }
         if product.productCode == "hero" {
-            guard !isBusy(uid: "heroes"), !isBusy(uid: "heroes@windows") else { return }
+            guard !isBusy(uid: "heroes"), !isBusy(uid: "heroes@windows") else { return false }
         }
         Log.notice(.install, "requested", nil, ["uid": product.uid, "path": folder.path, "region": region.rawValue,
                                                 "language": languages.text, "speech_language": languages.speech])
         if remembersFolder { rememberInstallFolder(folder.deletingLastPathComponent(), for: platform) }
         let install = product.install(at: folder, region: region, languages: languages,
             tagString: "\(platform.manifestTag) \(region.launchOptionValue) \(languages.text) text \(languages.speech) speech", platform: platform)
-        await startDownload(DownloadRequest(kind: .install, install: install, product: product), volumeUUID: volume,
-                            keepsMacAwake: keepsMacAwake)
+        Task {
+            await startDownload(DownloadRequest(kind: .install, install: install, product: product), volumeUUID: volume,
+                                keepsMacAwake: keepsMacAwake)
+        }
+        return true
     }
 
     /// The drive a download goes to, read off the main thread. Callers
@@ -1721,6 +1903,14 @@ final class AppModel {
         }
         discardDownload(uid: game.id, inFront: false)
         uninstallingFolders.remove(folder)
+        if !keepingUserFiles, let title = WindowsTitle.forInstall(game.install) {
+            var preferences = windowsEngines
+            preferences.clearSticky(for: title)
+            if preferences != windowsEngines {
+                windowsEngines = preferences
+                windowsEngines.save()
+            }
+        }
         var cleanupError: Error?
         if plan.sharesStorage && CASCStorageCleaner.reclaimsSpace {
             // Network fetches can make this take minutes: the other versions
@@ -1803,9 +1993,16 @@ final class AppModel {
         return request.kind == .update || request.kind == .languages
     }
 
+    func isSupported(_ game: Game) -> Bool {
+        if let title = WindowsTitle.forInstall(game.install) {
+            return game.isInstalled && windowsCapabilities.isAnyEngineAvailable(for: title)
+        }
+        return game.isSupported
+    }
+
     func canPlay(_ game: Game) -> Bool {
         !(isNativeWoW(game) && downloadQueue.wowPlayGate.isApplying) &&
-            !isPreparingToQuit && game.isSupported && !isRunning(game) && (!isBusy(game) || canPlayDuringDownload(game)) && !isSigningIn &&
+            !isPreparingToQuit && isSupported(game) && !isRunning(game) && (!isBusy(game) || canPlayDuringDownload(game)) && !isSigningIn &&
             // WoW editions share one launch preference slot. Other games
             // can start while a WoW client consumes its handoff.
             !(isNativeWoW(game) && (isFindingWoWAccounts || games.contains { isNativeWoW($0) && phases[$0.id] == .launching }))
@@ -1816,7 +2013,14 @@ final class AppModel {
     /// active one stays active.
     func play(_ game: Game, forceSignIn: Bool = false, as accountID: String? = nil) async {
         guard canPlay(game) else { return }
-        guard acceptGraphicsLicense(for: WindowsTitle.forInstall(game.install)) else { return }
+        let title = WindowsTitle.forInstall(game.install)
+        var engine = title.flatMap { windowsEngine(for: $0) } ?? .wine
+        if let title, title.usesAppleGraphics(for: engine), !hasAcceptedGraphicsLicense(for: title, engine: engine) {
+            guard await acceptGraphicsLicense(for: title, engine: engine, over: NSApp.keyWindow) else { return }
+            guard canPlay(game) else { return }
+            engine = windowsEngine(for: title) ?? .wine
+            if title.usesAppleGraphics(for: engine), !hasAcceptedGraphicsLicense(for: title, engine: engine) { return }
+        }
         let account: Account?
         if let accountID {
             guard let other = accountList[accountID] else { return }
@@ -1833,7 +2037,7 @@ final class AppModel {
             let mode = CGDisplayCopyDisplayMode(displayID)
             let display = mode.map { WindowsDisplay(width: $0.pixelWidth, height: $0.pixelHeight,
                                                     framesPerSecond: screen?.maximumFramesPerSecond ?? 60) }
-            var plan = try GameLauncher.plan(for: game, region: regionOverride, display: display)
+            var plan = try GameLauncher.plan(for: game, region: regionOverride, display: display, windowsEngine: engine)
             if plan.isWindows { phases[game.id] = .preparingWindows(nil) }
             else { phases[game.id] = .signingIn }
             if isNativeWoW(game) {
@@ -1848,10 +2052,39 @@ final class AppModel {
                 let initialPlan = plan
                 try await Task.detached { try GameLauncher.checkForUnfinishedUpdate(initialPlan) }.value
             }
-            let session = try await GameLauncher.prepareWindows(plan) { [weak self] progress in
-                Task { @MainActor in
-                    guard let self, case .preparingWindows = self.phases[game.id] else { return }
-                    self.phases[game.id] = .preparingWindows(progress.completedFiles == progress.totalFiles ? nil : progress)
+            var activeEngine = engine
+            let session: WindowsGameSession?
+            do {
+                session = try await GameLauncher.prepareWindows(plan) { [weak self] progress in
+                    Task { @MainActor in
+                        guard let self, case .preparingWindows = self.phases[game.id] else { return }
+                        self.phases[game.id] = .preparingWindows(progress.completedFiles == progress.totalFiles ? nil : progress)
+                    }
+                }
+            } catch {
+                // Before game handoff: if Mach9 has never been initialized for this
+                // title (so no Mach9 saves can be hidden) and Wine is usable without
+                // prompting, fall back to Wine instead of stranding Play on a failed
+                // Mach9 download or setup. Never retry after cancellation or busy.
+                if plan.isWindows, engine == .mach9, let title,
+                   WindowsRuntime.canFallbackToWine(after: error),
+                   windowsCapabilities.isAvailable(title, for: .wine),
+                   hasAcceptedGraphicsLicense(for: title, engine: .wine),
+                   await Task.detached(priority: .userInitiated, operation: {
+                       !WindowsRuntime.hasInitializedPrefix(for: title, engine: .mach9)
+                   }).value {
+                    Log.warning(.launch, "mach9_prepare_fallback", nil, ["uid": game.id, "error": error])
+                    activeEngine = .wine
+                    plan = try GameLauncher.plan(for: game, region: regionOverride, display: display, windowsEngine: .wine)
+                    phases[game.id] = .preparingWindows(nil)
+                    session = try await GameLauncher.prepareWindows(plan) { [weak self] progress in
+                        Task { @MainActor in
+                            guard let self, case .preparingWindows = self.phases[game.id] else { return }
+                            self.phases[game.id] = .preparingWindows(progress.completedFiles == progress.totalFiles ? nil : progress)
+                        }
+                    }
+                } else {
+                    throw error
                 }
             }
             phases[game.id] = .signingIn
@@ -1932,6 +2165,7 @@ final class AppModel {
             phases[game.id] = .launching
             if let session {
                 let pid = try await GameLauncher.launchWindows(plan, token: token, session: session, gameName: game.displayName)
+                if let title { recordWindowsLaunch(activeEngine, for: title) }
                 windowsSessions[game.id] = session
                 observeWindowsExit(pid: pid, game: game)
                 Task { [weak self] in await self?.revealWindowsGame(game) }
@@ -2376,7 +2610,10 @@ final class AppModel {
     private func loginTarget() -> (codename: String, region: Region) {
         let last = UserDefaults.standard.string(forKey: Self.lastPlayedKey)
         let candidates = games.filter { $0.id == last } + games.filter { $0.id != last }
-        let plan = candidates.lazy.compactMap { try? GameLauncher.plan(for: $0, region: self.regionOverride) }.first
+        let plan = candidates.lazy.compactMap {
+            try? GameLauncher.plan(for: $0, region: self.regionOverride,
+                                   windowsEngine: self.windowsEngine(for: $0) ?? .wine)
+        }.first
         return (plan?.codename ?? InstallableProduct.hearthstone.codename, plan?.region ?? regionOverride ?? .us)
     }
 
@@ -2668,6 +2905,7 @@ final class AppModel {
 
     private func observeWindowsExit(pid: Int32, game: Game) {
         guard windowsObservers[pid] == nil else { return }
+        let detectedEngine = WineProcesses.engine(for: pid)
         let source = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: .main)
         source.setEventHandler { [weak self] in
             MainActor.assumeIsolated {
@@ -2684,7 +2922,7 @@ final class AppModel {
                         self.refreshRunning()
                     }
                 } else {
-                    Task { await WindowsRuntime.cleanupAfterExit(install: game.install) }
+                    Task { await WindowsRuntime.cleanupAfterExit(install: game.install, engine: detectedEngine) }
                 }
                 self.refreshRunning()
             }
@@ -2761,23 +2999,43 @@ final class AppModel {
 
     /// Apple's component has separate terms. Keep consent local and keyed to
     /// the actual license bytes, shared by games that use the same component.
-    private func acceptGraphicsLicense(for title: WindowsTitle?) -> Bool {
-        guard title?.backend == .d3dMetal else { return true }
-        guard let data = try? WindowsGraphics.licenseData(),
+    func hasAcceptedGraphicsLicense(for title: WindowsTitle?, engine: WindowsEngine = .wine) -> Bool {
+        guard let title, title.usesAppleGraphics(for: engine) else { return true }
+        guard let hash = windowsCapabilities.graphicsLicenseHash else { return false }
+        return UserDefaults.standard.string(forKey: "acceptedWindowsGraphicsLicense") == hash
+    }
+
+    private func acceptGraphicsLicense(for title: WindowsTitle?, engine: WindowsEngine = .wine,
+                                       over window: NSWindow? = nil) async -> Bool {
+        guard let title, title.usesAppleGraphics(for: engine) else { return true }
+        let key = "acceptedWindowsGraphicsLicense"
+        if let cachedHash = windowsCapabilities.graphicsLicenseHash,
+           UserDefaults.standard.string(forKey: key) == cachedHash {
+            return true
+        }
+        let resources = windowsCapabilities.graphicsResources
+        let loaded: (Data, String)? = await Task.detached(priority: .userInitiated) {
+            guard let data = try? WindowsGraphics.licenseData(from: resources ?? WindowsGraphics.resources) else { return nil }
+            let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            return (data, hash)
+        }.value
+        guard let (data, hash) = loaded,
               let text = try? NSAttributedString(data: data, options: [.documentType: NSAttributedString.DocumentType.rtf], documentAttributes: nil)
         else {
             let alert = NSAlert()
             alert.messageText = "Graphics component unavailable"
             alert.informativeText = "The graphics license could not be verified. Reinstall or update Waypoint before trying again."
-            alert.runModalInFront()
+            if let window { _ = await alert.beginSheetModal(for: window) }
+            else { alert.runModalInFront() }
             return false
         }
-        let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        let key = "acceptedWindowsGraphicsLicense"
+        if windowsCapabilities.graphicsLicenseHash != hash {
+            windowsCapabilities.graphicsLicenseHash = hash
+        }
         if UserDefaults.standard.string(forKey: key) == hash { return true }
         let alert = NSAlert()
         alert.messageText = "Apple graphics components"
-        alert.informativeText = "\(title!.displayName) uses Apple's D3DMetal graphics component, provided under the license below. Review the terms before continuing."
+        alert.informativeText = "\(title.displayName) uses Apple's D3DMetal graphics component, provided under the license below. Review the terms before continuing."
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 480, height: 250))
         scroll.hasVerticalScroller = true
         let view = NSTextView(frame: scroll.bounds)
@@ -2790,7 +3048,12 @@ final class AppModel {
         alert.accessoryView = scroll
         alert.addButton(withTitle: "Agree and Continue")
         alert.addButton(withTitle: "Cancel")
-        guard alert.runModalInFront() == .alertFirstButtonReturn else { return false }
+        let response: NSApplication.ModalResponse = if let window {
+            await alert.beginSheetModal(for: window)
+        } else {
+            alert.runModalInFront()
+        }
+        guard response == .alertFirstButtonReturn else { return false }
         UserDefaults.standard.set(hash, forKey: key)
         return true
     }

@@ -44,7 +44,7 @@ public struct Game: Identifiable, Equatable, Sendable {
     /// Whether Waypoint knows how to log this game in without Battle.net.
     /// Intel-only games run through Rosetta when it's installed.
     public var isSupported: Bool {
-        if install.platform == .windows { return isInstalled && WindowsTitle.forInstall(install)?.isAvailable == true }
+        if install.platform == .windows { return isInstalled && WindowsTitle.forInstall(install)?.isAnyEngineAvailable == true }
         return InstallableProduct.forProduct(install.productCode)?.supportedPlatforms.contains(.macOS) == true &&
             appURL != nil && (runsNatively || Rosetta.isInstalled)
     }
