@@ -95,9 +95,6 @@ void mainCRTStartup(void){
   title=0;
   for(unsigned int i=0;i<sizeof(titles)/sizeof(titles[0]);i++)if(equal(id,titles[i].id))title=&titles[i];
   if(!title)finish(2,"invalid-input\n");
-  #ifdef WAYPOINT_TITLE_BRIDGE
-  if(title==&titles[0])finish(2,"invalid-input\n");
-  #endif
  }
  const WCHAR *keyPath=title->key;
  BLOB entropy={16,entropyBytes},plain={0,0},protected={0,0};

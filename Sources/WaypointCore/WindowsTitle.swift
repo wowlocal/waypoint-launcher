@@ -35,8 +35,32 @@ public enum WindowsTitle: String, CaseIterable, Sendable {
     /// until gameplay checks have passed.
     public var platformLabel: String { isQualified ? "Windows" : "Windows · Preview" }
     /// How it runs, for a tooltip: the backend is detail, not part of the name.
-    public var backendDescription: String {
-        backend == .dxmt ? "Runs with Wine and DXMT." : "Runs with Wine and D3DMetal."
+    public var backendDescription: String { backendDescription(for: .wine) }
+
+    public func backendDescription(for engine: WindowsEngine) -> String {
+        switch engine {
+        case .wine:
+            backend == .dxmt ? "Runs with Wine and DXMT." : "Runs with Wine and D3DMetal."
+        case .mach9:
+            (self == .heroes || self == .overwatch)
+                ? "Runs with Mach9 and DXMT."
+                : "Runs with Mach9 and vkd3d-proton."
+        }
+    }
+
+    public func runtimeSummary(for engine: WindowsEngine) -> String {
+        switch engine {
+        case .wine:
+            backend == .dxmt ? "Wine and DXMT (Rosetta)" : "Wine and D3DMetal (Rosetta)"
+        case .mach9:
+            (self == .heroes || self == .overwatch)
+                ? "ARM64 Wine and DXMT (no Rosetta)"
+                : "ARM64 Wine and vkd3d-proton (no Rosetta)"
+        }
+    }
+
+    public func usesAppleGraphics(for engine: WindowsEngine) -> Bool {
+        engine == .wine && backend == .d3dMetal
     }
     public var executablePath: String {
         switch self {
@@ -104,16 +128,86 @@ public enum WindowsTitle: String, CaseIterable, Sendable {
             : OperatingSystemVersion(majorVersion: 15, minorVersion: 0, patchVersion: 0)
     }
     public var isHostSupported: Bool {
-        #if arch(arm64)
-        ProcessInfo.processInfo.isOperatingSystemAtLeast(minimumOS) && Rosetta.isInstalled
-        #else
-        false
-        #endif
+        isHostSupported(for: .wine)
     }
+
+    public func isHostSupported(for engine: WindowsEngine) -> Bool {
+        switch engine {
+        case .wine:
+            #if arch(arm64)
+            ProcessInfo.processInfo.isOperatingSystemAtLeast(minimumOS) && Rosetta.isInstalled
+            #else
+            false
+            #endif
+        case .mach9:
+            Mach9Runtime.isHostSupported
+        }
+    }
+
     public var isAvailable: Bool {
-        isEnabled && isHostSupported && WindowsRuntime.resources != nil &&
-            (self == .heroes || WindowsRuntime.bridgeResources != nil) &&
-            (backend != .d3dMetal || WindowsGraphics.resources != nil)
+        isAvailable(for: .wine)
+    }
+
+    public func isAvailable(for engine: WindowsEngine,
+                            windowsResources: URL? = WindowsRuntime.resources,
+                            bridgeResources: URL? = WindowsRuntime.bridgeResources,
+                            graphicsResources: URL? = WindowsGraphics.resources) -> Bool {
+        guard isEnabled, isHostSupported(for: engine) else { return false }
+        switch engine {
+        case .wine:
+            return windowsResources != nil
+                && (self == .heroes || bridgeResources.map { WindowsBridge.supports(self, in: $0) } == true)
+                && (backend != .d3dMetal || graphicsResources != nil)
+        case .mach9:
+            return bridgeResources.map { WindowsBridge.supports(self, in: $0) } == true
+        }
+    }
+
+    public var isAnyEngineAvailable: Bool {
+        isAvailable(for: .wine) || isAvailable(for: .mach9)
+    }
+
+    public func effectiveEngine(using preferences: WindowsEnginePreferences,
+                                windowsResources: URL? = WindowsRuntime.resources,
+                                bridgeResources: URL? = WindowsRuntime.bridgeResources,
+                                graphicsResources: URL? = WindowsGraphics.resources) -> WindowsEngine? {
+        preferences.resolved(for: self) { engine in
+            isAvailable(for: engine, windowsResources: windowsResources,
+                        bridgeResources: bridgeResources, graphicsResources: graphicsResources)
+        }
+    }
+
+    public func unavailableReason(for engine: WindowsEngine,
+                                  windowsResources: URL? = WindowsRuntime.resources,
+                                  bridgeResources: URL? = WindowsRuntime.bridgeResources,
+                                  graphicsResources: URL? = WindowsGraphics.resources) -> String? {
+        guard !isAvailable(for: engine, windowsResources: windowsResources,
+                           bridgeResources: bridgeResources, graphicsResources: graphicsResources) else { return nil }
+        switch engine {
+        case .wine:
+            #if arch(arm64)
+            let hasResources = windowsResources != nil
+                && (self == .heroes || bridgeResources.map { WindowsBridge.supports(self, in: $0) } == true)
+                && (backend != .d3dMetal || graphicsResources != nil)
+            if !hasResources { return "Unavailable in this build" }
+            if !ProcessInfo.processInfo.isOperatingSystemAtLeast(minimumOS) {
+                return "Requires macOS \(minimumOS.majorVersion).\(minimumOS.minorVersion) or later"
+            }
+            if !Rosetta.isInstalled { return "Requires Rosetta" }
+            return "Unavailable in this build"
+            #else
+            return "Requires Apple silicon"
+            #endif
+        case .mach9:
+            #if arch(arm64)
+            if !Mach9Runtime.isHostSupported {
+                return "Requires macOS \(Mach9Runtime.minimumOS.majorVersion).\(Mach9Runtime.minimumOS.minorVersion) or later"
+            }
+            return "Unavailable in this build"
+            #else
+            return "Requires Apple silicon"
+            #endif
+        }
     }
 
     func environment(prefix: URL, wineRoot: URL, display: WindowsDisplay?, graphics: URL? = nil) -> [String: String] {

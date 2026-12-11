@@ -24,8 +24,8 @@ hand-off or game exit, and do not import another prefix's account state.
 
 ## Other Battle.net titles
 
-The title bridge accepts only this protocol, and rejects the legacy HotS
-frames and the `hero` title. The legacy helper rejects this protocol:
+The title bridge accepts only this protocol and rejects legacy HotS frames.
+The legacy helper rejects this protocol:
 
 ```text
 WAYPOINT-WINDOWS-2
@@ -36,10 +36,11 @@ EU
 enUS
 ```
 
-The fixed allowlist is `pro` (Overwatch), `osi` (Diablo II: Resurrected) and
-`fenris` (Diablo IV). Executables, working directories, arguments and registry
-keys are compiled in; input cannot select an arbitrary executable. Overwatch's
-product code is `pro`, but its install and launch uid is `prometheus`.
+The fixed allowlist is `hero` (Heroes of the Storm, used by the optional Mach9
+runtime), `pro` (Overwatch), `osi` (Diablo II: Resurrected) and `fenris`
+(Diablo IV). Executables, working directories, arguments and registry keys are
+compiled in; input cannot select an arbitrary executable. Overwatch's product
+code is `pro`, but its install and launch uid is `prometheus`.
 `prepare`, `probe` and `clear` accept no payload; `write` and `launch` require
 exactly the three payload lines shown above. No extra lines are accepted.
 

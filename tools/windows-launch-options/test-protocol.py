@@ -59,14 +59,14 @@ with tempfile.TemporaryDirectory(prefix="waypoint-bridge-protocol-") as tmp:
         check(control("pro", "prepare"), 2, "invalid-input\n")
         current = bridge
         check("prepare\n", 2, "invalid-input\n")
-        check(control("hero", "prepare"), 2, "invalid-input\n")
-        for title in ["pro", "osi", "fenris"]:
+        for title in ["hero", "pro", "osi", "fenris"]:
             check(control(title, "prepare"))
             check(control(title, "write") + f"{ticket}\nEU\nenUS\n")
             check(control(title, "probe"), output="protected-ticket-valid\n")
         check(control("pro", "clear"))
         check(control("pro", "probe"), 3, "missing-token\n")
         check(control("osi", "probe"), output="protected-ticket-valid\n")
+        check(control("hero", "probe"), output="protected-ticket-valid\n")
         for frame in [control("unknown", "launch"), control("pro", "arbitrary.exe"),
                       control("pro", "write") + f"{ticket}\nEU\nenUS\nextra\n",
                       control("pro", "write") + f"{ticket}\nZZ\nenUS\n",
@@ -75,7 +75,7 @@ with tempfile.TemporaryDirectory(prefix="waypoint-bridge-protocol-") as tmp:
         # Failed CreateProcess must remove the ticket it just wrote.
         check(control("pro", "launch") + f"{ticket}\nEU\nenUS\n", 8, "launch-failed\n")
         check(control("pro", "probe"), 3, "missing-token\n")
-        for title in ["osi", "fenris"]:
+        for title in ["hero", "osi", "fenris"]:
             check(control(title, "clear"))
         print("Legacy and per-title DPAPI protocols, isolation, rejection and failed-launch cleanup passed")
     finally:

@@ -87,6 +87,35 @@ bundles default to a separate identifier and no update feed, including signed
 builds. The public release pipeline rejects experimental app bundles and checks
 the title bridge, graphics descriptor and original license before publication.
 
+## Optional Mach9 runtime (Experimental)
+
+On Apple silicon Macs running macOS 26.4 or later, users can optionally opt into
+the experimental [Mach9](https://github.com/athei/mach9) runtime during install,
+per game from its **… → Windows Runtime** menu, or as the default Windows
+runtime in **Settings → General**. The existing Wine runtime remains the default
+while Mach9 gameplay compatibility is evaluated.
+
+- **Pinned releases**: macOS 26.4–26.x uses Mach9 0.4.0 (`wine-v0.4.0-macos-arm64.tar.xz`,
+  131,698,496 bytes); macOS 27.0+ uses Mach9 0.7.0 (`wine-v0.7.0-macos-arm64.tar.xz`,
+  131,846,212 bytes). Both are verified by exact archive size, archive SHA-256,
+  and canonical extracted tree digest (files, symlinks, and POSIX modes) before
+  publication into `Runtimes/mach9-<version>`.
+- **No Rosetta or Apple D3DMetal**: Mach9 runs Wine natively as arm64 with FEX
+  emulating only x86/x64 game code. D3D10/11 run through ARM64X DXMT, and D3D12
+  runs through vkd3d-proton on Mesa KosmicKrisp. Selecting Mach9 skips the Apple
+  D3DMetal download and license prompt; switching back to Wine collects Apple's
+  license before committing the change.
+- **Separate prefix and local saves**: Each title keeps its Mach9 prefix at
+  `Windows/<product>/prefix-mach9-v1`, separate from the default `prefix-v1`
+  prefix, so switching runtimes never mixes D3DMetal DLLs or Wine versions and
+  keeps local saves and settings (such as offline Diablo II characters) separate
+  until you switch back. Mach9 prefixes preserve Mach9's ARM64X Wine builtins
+  (`lib/wine/aarch64-windows/*.dll`) in `system32` and apply per-game rules via
+  `WINE_COMPATDB` (hiding D3D12 for Overwatch to stay on DX11, disabling
+  `nvapi64`/`nvngx` for D3D12/DX11 titles, and applying HotS's `DXMT_CONFIG`).
+  Direct SSO uses the same per-title stdin bridge (`WAYPOINT-WINDOWS-2`), whose
+  manifest declares supported titles (`["hero", "pro", "osi", "fenris"]`).
+
 ## Qualification evidence
 
 On 2026-10-19 the production preparation path downloaded and verified the

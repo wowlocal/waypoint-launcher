@@ -9,16 +9,23 @@ public enum DiagnosticsReport {
     public static func make(library: GameLibrary = GameLibrary(), recentProblems: Int = 30,
                             diagnostics: Diagnostics = .shared) -> [String: Any] {
         let os = ProcessInfo.processInfo.operatingSystemVersion
+        let installedApp = URL(fileURLWithPath: "/Applications/Waypoint.app")
+        let isCLI = Bundle.main.bundleIdentifier == nil
+        let defaults = isCLI ? (UserDefaults(suiteName: "dev.waypoint.launcher") ?? .standard) : .standard
+        let enginePreferences = WindowsEnginePreferences.load(from: defaults)
+        let capabilities = WindowsRuntimeCapabilities.detect(in: isCLI ? installedApp : nil)
         var report: [String: Any] = [
             "generated_at": Diagnostics.timestamp(Date()),
             "macos": "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)",
             "arch": machineArchitecture(),
             "rosetta_installed": FileManager.default.fileExists(atPath: "/Library/Apple/usr/libexec/oah/libRosettaRuntime"),
+            "mach9_supported": Mach9Runtime.isHostSupported,
+            "mach9_version": Mach9Runtime.currentRelease?.version ?? "unsupported",
+            "windows_engine_default": enginePreferences.defaultEngine.rawValue,
             "log_directory": diagnostics.directory.path,
             "verbose_logging": diagnostics.verbose,
         ]
 
-        let installedApp = URL(fileURLWithPath: "/Applications/Waypoint.app")
         if let info = Bundle(url: installedApp)?.infoDictionary {
             report["waypoint_app"] = [
                 "path": installedApp.path,
@@ -29,7 +36,7 @@ public enum DiagnosticsReport {
         }
 
         report["games"] = library.games().map { game -> [String: Any] in
-            [
+            var entry: [String: Any] = [
                 "uid": game.install.uid,
                 "product": game.install.productCode,
                 "name": game.displayName,
@@ -44,6 +51,12 @@ public enum DiagnosticsReport {
                 "supported": game.isSupported,
                 "running": !RunningProcesses.inside(URL(fileURLWithPath: game.install.installPath)).isEmpty,
             ]
+            if let title = WindowsTitle.forInstall(game.install) {
+                let engine = capabilities.effectiveEngine(for: title, preferences: enginePreferences)
+                entry["supported"] = game.isInstalled && engine != nil
+                entry["windows_engine"] = engine?.rawValue ?? "unavailable"
+            }
+            return entry
         }
         report["waypoint_install_records"] = library.stateStore.load().mapValues { build -> [String: Any] in
             ["version": build.version, "build_config": build.buildConfig, "path": build.installPath ?? "(Battle.net install)"]

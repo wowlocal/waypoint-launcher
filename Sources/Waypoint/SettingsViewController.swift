@@ -102,6 +102,8 @@ private final class GeneralSettings: SettingsPane {
     private let model: AppModel
     private let regionPopup = NSPopUpButton()
     private let artworkCheckbox = NSButton(checkboxWithTitle: "Show game artwork", target: nil, action: nil)
+    private let mach9Checkbox = NSButton(checkboxWithTitle: "Use Mach9 (Experimental) by default for Windows games", target: nil, action: nil)
+    private var mach9Section: NSStackView?
     private let updater: AppUpdater
     private let tipsCheckbox = NSButton(checkboxWithTitle: "Get tip builds", target: nil, action: nil)
     private let tipsStatus = NSTextField(wrappingLabelWithString: "")
@@ -126,6 +128,13 @@ private final class GeneralSettings: SettingsPane {
         artworkCheckbox.target = self
         artworkCheckbox.action = #selector(artworkChanged)
         section("Artwork", [artworkCheckbox, note("A picture behind each game, and icons for games that aren’t installed. Downloaded from Blizzard’s catalog (about 7 MB); turning this off deletes the downloaded files.")])
+
+        mach9Checkbox.target = self
+        mach9Checkbox.action = #selector(mach9Changed)
+        let version = Mach9Runtime.currentRelease.map { " (\($0.version))" } ?? ""
+        mach9Section = section("Windows Runtime", [mach9Checkbox,
+                                                   note("Run Windows games natively on Apple silicon without Rosetta using experimental Mach9\(version). Switching runtimes keeps local saves and settings (such as offline characters) separate until you switch back. You can also choose a runtime per game in its menu.")])
+        observeChanges { [weak self] in self?.renderMach9() }
 
         // Development builds don't update themselves: no choice to offer.
         if updater.canUpdate {
@@ -159,6 +168,13 @@ private final class GeneralSettings: SettingsPane {
     }
 
     private func renderArtwork() { artworkCheckbox.state = model.showsArtwork ? .on : .off }
+    private func renderMach9() {
+        let shows = model.offersMach9Setting
+        let changed = mach9Section?.isHidden == shows
+        mach9Section?.isHidden = !shows
+        mach9Checkbox.state = model.usesMach9ByDefault ? .on : .off
+        if changed, view.window != nil { fit() }
+    }
 
     private func renderUpdates() {
         tipsCheckbox.state = updater.receivesTips ? .on : .off
@@ -172,6 +188,14 @@ private final class GeneralSettings: SettingsPane {
     @objc private func tipsChanged() { updater.setReceivesTips(tipsCheckbox.state == .on) }
     @objc private func restart() { updater.restartToUpdate() }
     @objc private func artworkChanged() { model.showsArtwork = artworkCheckbox.state == .on }
+    @objc private func mach9Changed() {
+        let enabled = mach9Checkbox.state == .on
+        let window = view.window
+        Task { [weak self] in
+            let applied = await self?.model.setUsesMach9ByDefault(enabled, over: window) ?? false
+            if !applied { self?.renderMach9() }
+        }
+    }
 }
 
 // MARK: Account

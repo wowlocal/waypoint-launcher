@@ -8,6 +8,7 @@ struct GameRowState {
     var game: Game
     var phase: AppModel.Phase
     var isRunning: Bool
+    var isSupported: Bool
     var showsSignInFailure = false
     var needsWoWSignIn = false
     var needsStorageRecovery = false
@@ -17,6 +18,8 @@ struct GameRowState {
     var showsEdition: Bool
     /// The chosen WoW license, when the account has several to choose from.
     var wowAccount: String?
+    /// The active Windows compatibility runtime for Windows games.
+    var windowsEngine: WindowsEngine? = nil
     var download: DownloadControls
     /// The game's picture, once it has been downloaded.
     var banner: URL?
@@ -29,13 +32,15 @@ struct GameRowState {
 extension GameRowState {
     @MainActor init(_ game: Game, model: AppModel) {
         self.init(game: game, phase: model.phase(of: game), isRunning: model.isRunning(game),
+                  isSupported: model.isSupported(game),
                   showsSignInFailure: model.showsHearthstoneSignInFailure(for: game),
                   needsWoWSignIn: model.needsWoWSignIn(for: game),
                   needsStorageRecovery: model.gamesNeedingStorageRecovery.contains(game.id),
                   update: model.availableUpdate(for: game), canPlay: model.canPlay(game),
                   canUpdate: model.canUpdate(game), showsEdition: game.install.productCode == "hero" &&
-                    (WindowsHeroes.isAvailable || model.heroesEdition(.windows) != nil),
+                    (model.offersWindowsHeroesInstall || model.heroesEdition(.windows) != nil),
                   wowAccount: model.shownWoWAccount(for: game)?.name,
+                  windowsEngine: model.windowsEngine(for: game),
                   download: DownloadControls(uid: game.id, model: model),
                   banner: model.artwork(productCode: game.install.productCode).picture,
                   automaticStatus: model.automaticUpdateStatus(for: game),
@@ -50,6 +55,7 @@ struct InstallableRowState {
     /// The download job's key: the product's uid on the platform it installs for.
     var uid: String
     var download: DownloadControls
+    var windowsEngine: WindowsEngine?
     /// The game's picture and icon, where there are any.
     var picture: URL?
     var icon: URL?
@@ -59,8 +65,10 @@ extension InstallableRowState {
     @MainActor init(_ product: InstallableProduct, phase: AppModel.Phase, model: AppModel) {
         let uid = model.installKey(for: product)
         let artwork = model.artwork(productCode: product.productCode)
+        let platform = model.shownPlatform(for: product)
+        let engine = platform == .windows ? product.windowsTitle.flatMap { model.windowsEngine(for: $0) } : nil
         self.init(product: product, phase: phase, uid: uid, download: DownloadControls(uid: uid, model: model),
-                  picture: artwork.picture, icon: artwork.icon)
+                  windowsEngine: engine, picture: artwork.picture, icon: artwork.icon)
     }
 }
 
@@ -165,8 +173,11 @@ final class GameCell: NSView {
         if state.showsEdition {
             let edition = edition ?? makeEdition()
             edition.isHidden = false
-            edition.item(at: 0)?.title = WindowsHeroes.isAvailable ? "Windows (recommended)" : "Windows"
-            edition.item(at: 0)?.isEnabled = WindowsHeroes.isAvailable
+            let heroesAvailable = model.offersWindowsHeroesInstall
+            edition.item(at: 0)?.title = model.recommendsWindowsHeroes
+                ? "Windows (recommended)"
+                : (heroesAvailable ? "Windows (experimental)" : "Windows")
+            edition.item(at: 0)?.isEnabled = heroesAvailable
             edition.selectItem(at: game.install.platform == .windows ? 0 : 1)
             let isUninstalling = if case .uninstalling = state.phase { true } else { false }
             edition.isEnabled = !state.isRunning && !model.isSigningIn && state.phase != .launching && !isUninstalling
@@ -226,7 +237,9 @@ final class GameCell: NSView {
                 detail.textColor = .systemOrange
             } else {
                 detail.stringValue = Self.summary(of: game, wowAccount: state.wowAccount)
-                detailTooltip = WindowsTitle.forInstall(game.install)?.backendDescription
+                detailTooltip = WindowsTitle.forInstall(game.install).map {
+                    $0.backendDescription(for: state.windowsEngine ?? .wine)
+                }
             }
         }
 
@@ -255,7 +268,7 @@ final class GameCell: NSView {
             show(status: "Needs attention")
         } else if state.isRunning, !hasDownloadControls {
             showRunning()
-        } else if !game.isSupported, !game.isOffline, !hasDownloadControls {
+        } else if !state.isSupported, !game.isOffline, !hasDownloadControls {
             show(status: !game.isInstalled ? "Not installed" : (game.install.platform == .windows ? "Windows support unavailable" : (game.runsNatively ? "Unsupported" : "Needs Rosetta")))
         } else {
             switch state.phase {
@@ -298,7 +311,7 @@ final class GameCell: NSView {
     @objc private func changeEdition() {
         guard let model, let state, let edition, state.game.install.productCode == "hero" else { return }
         let platform: InstallPlatform = edition.indexOfSelectedItem == 0 ? .windows : .macOS
-        guard platform == .macOS || WindowsHeroes.isAvailable else { return }
+        guard platform == .macOS || WindowsTitle.heroes.isAnyEngineAvailable else { return }
         if model.heroesEdition(platform)?.isInstalled == true {
             model.selectHeroesEdition(platform)
         } else if let product = InstallableProduct.forProduct("hero") {
@@ -390,7 +403,7 @@ final class GameCell: NSView {
         guard let state else { return false }
         switch state.phase {
         // A running game still has its folders to show.
-        case .idle, .failed: return state.game.isInstalled || (state.game.isSupported && !state.isRunning) || state.game.locationID != nil || offersAutomaticUpdates
+        case .idle, .failed: return state.game.isInstalled || (state.isSupported && !state.isRunning) || state.game.locationID != nil || offersAutomaticUpdates
         default: return offersAutomaticUpdates
         }
     }
@@ -427,7 +440,7 @@ final class GameCell: NSView {
             menu.addItem(automatic)
             return menu
         }
-        if game.isSupported, !state.isRunning {
+        if state.isSupported, !state.isRunning {
             if model.availableUpdate(for: game) != nil {
                 menu.addItem(ActionItem("Play Without Updating") { Task { await model.play(game) } })
             }
@@ -474,6 +487,39 @@ final class GameCell: NSView {
                     item.submenu = choices
                     menu.addItem(item)
                 }
+            }
+            if let title = WindowsTitle.forInstall(game.install),
+               model.offersWindowsEngineChoice(for: title) {
+                let explicit = model.explicitWindowsEngine(for: title)
+                let sticky = model.stickyWindowsEngine(for: title)
+                let pinned = explicit ?? sticky
+                let defaultEngine = model.windowsEngines.defaultEngine
+                let runtimeItem = NSMenuItem(title: "Windows Runtime", action: nil, keyEquivalent: "")
+                let choices = NSMenu()
+                choices.autoenablesItems = false
+                let enabled = model.canPlay(game)
+                let window = self.window
+                let followDefault = ActionItem("Default (\(defaultEngine.menuTitle))", enabled: enabled) {
+                    Task { _ = await model.setWindowsEngine(nil, for: title, over: window) }
+                }
+                followDefault.state = pinned == nil ? .on : .off
+                followDefault.toolTip = title.backendDescription(for: defaultEngine)
+                choices.addItem(followDefault)
+                choices.addItem(.separator())
+                for engine in WindowsEngine.allCases {
+                    let choice = ActionItem(engine.menuTitle, enabled: enabled) {
+                        Task { _ = await model.setWindowsEngine(engine, for: title, over: window) }
+                    }
+                    choice.state = pinned == engine ? .on : .off
+                    choice.toolTip = title.backendDescription(for: engine)
+                    choices.addItem(choice)
+                }
+                choices.addItem(.separator())
+                let savesNote = NSMenuItem(title: "Switching runtimes keeps local saves and settings separate.", action: nil, keyEquivalent: "")
+                savesNote.isEnabled = false
+                choices.addItem(savesNote)
+                runtimeItem.submenu = choices
+                menu.addItem(runtimeItem)
             }
             let others = model.accounts.filter { $0.id != model.activeAccount?.id }
             if !others.isEmpty {
@@ -610,7 +656,9 @@ final class InstallableCell: NSView {
         showPicture(state.picture, on: &banner, in: self, below: row)
         let platform = model.shownPlatform(for: state.product)
         name.stringValue = state.product.displayName(on: platform)
-        let nameTooltip = platform == .windows ? state.product.windowsTitle?.backendDescription : nil
+        let nameTooltip = platform == .windows ? state.product.windowsTitle.map {
+            $0.backendDescription(for: state.windowsEngine ?? .wine)
+        } : nil
         if name.toolTip != nameTooltip { name.toolTip = nameTooltip }
         var detailTooltip: String?
         detail.textColor = .secondaryLabelColor
@@ -777,9 +825,12 @@ final class AvailableGameCell: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    func configure(_ product: InstallableProduct, platform: InstallPlatform?, picture: URL?, icon file: URL?) {
+    func configure(_ product: InstallableProduct, platform: InstallPlatform?, windowsEngine: WindowsEngine? = nil,
+                   picture: URL?, icon file: URL?) {
         name.stringValue = product.displayName(on: platform)
-        let nameTooltip = platform == .windows ? product.windowsTitle?.backendDescription : nil
+        let nameTooltip = platform == .windows ? product.windowsTitle.map {
+            $0.backendDescription(for: windowsEngine ?? .wine)
+        } : nil
         if name.toolTip != nameTooltip { name.toolTip = nameTooltip }
         icon.letter = String(product.displayName.prefix(1)).uppercased()
         icon.file = file

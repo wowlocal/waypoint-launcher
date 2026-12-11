@@ -9,7 +9,7 @@ import WaypointCore
 enum GameMenuItems {
     static func add(to menu: NSMenu, model: AppModel) {
         var play: [NSMenuItem] = [], update: [NSMenuItem] = [], downloading: [NSMenuItem] = []
-        for game in model.recentlyPlayedFirst(model.games) where game.isSupported {
+        for game in model.recentlyPlayedFirst(model.games) where model.isSupported(game) {
             if let item = downloadItem(uid: game.id, name: game.displayName, phase: model.phase(of: game), model: model) {
                 downloading.append(item)
             } else if model.availableUpdate(for: game) != nil, GameUpdate.canUpdate(game.install) {

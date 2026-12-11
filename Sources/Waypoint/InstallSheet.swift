@@ -12,6 +12,7 @@ final class InstallSheet: NSViewController {
     private var hasCustomParent = false
     private var sizeTask: Task<Void, Never>?
     private var volumeTask: Task<Void, Never>?
+    private var installTask: Task<Void, Never>?
     /// What the download takes, once known.
     private var downloadSize: UInt64?
     /// The location's volume, once read: nil while it's being read, or
@@ -25,6 +26,14 @@ final class InstallSheet: NSViewController {
     private let languagePicker: LanguagePicker
     private let regionPopup = NSPopUpButton()
     private let platformPopup = NSPopUpButton()
+    private let runtimeDisclosure = NSButton(title: "▸ Experimental runtime", target: nil, action: nil)
+    private var runtimeDisclosureRow: NSGridRow?
+    private let runtimePopup = NSPopUpButton()
+    private var runtimeRow: NSGridRow?
+    private var runtimeNoteRow: NSGridRow?
+    private let runtimeNote = NSTextField(wrappingLabelWithString: "Switching runtimes later keeps local saves and settings separate.")
+    private var showsRuntimePicker = false
+    private var chosenWindowsEngine: WindowsEngine?
     /// The download size, or "Calculating…" in its place until it's known:
     /// one line either way, so nothing moves when it arrives.
     private let sizeText = NSTextField.label(.body)
@@ -76,22 +85,56 @@ final class InstallSheet: NSViewController {
         regionPopup.action = #selector(refreshSize)
         sizeText.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
 
-        platformPopup.addItems(withTitles: ["Windows (recommended)", "macOS"])
+        let windowsLabel = model.recommendsWindowsHeroes ? "Windows (recommended)" : "Windows (experimental)"
+        platformPopup.addItems(withTitles: [windowsLabel, "macOS"])
         platformPopup.selectItem(at: platform == .windows ? 0 : 1)
         platformPopup.target = self
         platformPopup.action = #selector(changePlatform)
-        let platformRows: [[NSView]] = product.productCode == "hero" && WindowsHeroes.isAvailable
+        let platformRows: [[NSView]] = product.productCode == "hero" && model.offersWindowsHeroesInstall
             ? [[Self.formLabel("Version:"), platformPopup]] : []
+        var runtimeRows: [[NSView]] = []
+        if let title = product.windowsTitle, model.offersWindowsEngineChoice(for: title) {
+            let current = model.windowsEngine(for: title) ?? .wine
+            chosenWindowsEngine = current
+            runtimeDisclosure.isBordered = false
+            runtimeDisclosure.font = .preferredFont(forTextStyle: .subheadline)
+            runtimeDisclosure.contentTintColor = .secondaryLabelColor
+            runtimeDisclosure.alignment = .left
+            runtimeDisclosure.target = self
+            runtimeDisclosure.action = #selector(toggleRuntimeDisclosure)
+            for engine in WindowsEngine.allCases {
+                runtimePopup.addItem(withTitle: engine.menuTitle)
+                runtimePopup.lastItem?.toolTip = title.backendDescription(for: engine)
+            }
+            runtimePopup.selectItem(at: WindowsEngine.allCases.firstIndex(of: current) ?? 0)
+            runtimePopup.target = self
+            runtimePopup.action = #selector(changeRuntime)
+            runtimeNote.font = .preferredFont(forTextStyle: .subheadline)
+            runtimeNote.textColor = .secondaryLabelColor
+            runtimeNote.preferredMaxLayoutWidth = 360
+            runtimeRows = [
+                [NSGridCell.emptyContentView, runtimeDisclosure],
+                [Self.formLabel("Runtime:"), runtimePopup],
+                [NSGridCell.emptyContentView, runtimeNote],
+            ]
+        }
         let grid = NSGridView(views: platformRows + [[Self.formLabel("Location:"), locationRow], [NSGridCell.emptyContentView, volumeText]] + languagePicker.rows + [
             [Self.formLabel("Region:"), regionPopup],
             [Self.formLabel("Download:"), sizeText],
             [NSGridCell.emptyContentView, keepAwakeCheckbox],
-        ])
+        ] + runtimeRows)
         grid.column(at: 0).xPlacement = .trailing
         grid.rowAlignment = .firstBaseline
         grid.rowSpacing = 10
         grid.columnSpacing = 8
         grid.cell(for: volumeText)?.row?.topPadding = -4
+        if !runtimeRows.isEmpty {
+            runtimeDisclosureRow = grid.cell(for: runtimeDisclosure)?.row
+            runtimeRow = grid.cell(for: runtimePopup)?.row
+            runtimeNoteRow = grid.cell(for: runtimeNote)?.row
+            runtimeNoteRow?.topPadding = -4
+            updateRuntimeVisibility()
+        }
         keepAwakeCheckbox.state = .on
         keepAwakeCheckbox.target = self
         keepAwakeCheckbox.action = #selector(keepAwakeClicked)
@@ -122,6 +165,7 @@ final class InstallSheet: NSViewController {
         super.viewWillDisappear()
         sizeTask?.cancel()
         volumeTask?.cancel()
+        installTask?.cancel()
     }
 
     /// Where another edition sharing the game's folder is (WoW's), so the
@@ -257,7 +301,34 @@ final class InstallSheet: NSViewController {
     @objc private func keepAwakeClicked() { keepAwakeChosen = true }
 
     @objc private func cancel() {
+        installTask?.cancel()
+        installTask = nil
         dismiss(nil)
+    }
+
+    @objc private func toggleRuntimeDisclosure() {
+        showsRuntimePicker.toggle()
+        updateRuntimeVisibility()
+        view.window?.layoutIfNeeded()
+    }
+
+    @objc private func changeRuntime() {
+        let index = runtimePopup.indexOfSelectedItem
+        guard WindowsEngine.allCases.indices.contains(index) else { return }
+        chosenWindowsEngine = WindowsEngine.allCases[index]
+        updateRuntimeVisibility()
+    }
+
+    private func updateRuntimeVisibility() {
+        let isWindows = platform == .windows
+        runtimeDisclosureRow?.isHidden = !isWindows
+        runtimeDisclosure.title = showsRuntimePicker ? "▾ Experimental runtime" : "▸ Experimental runtime"
+        let showPicker = isWindows && showsRuntimePicker
+        runtimeRow?.isHidden = !showPicker
+        runtimeNoteRow?.isHidden = !showPicker
+        if let title = product.windowsTitle, let engine = chosenWindowsEngine {
+            runtimePopup.toolTip = title.backendDescription(for: engine)
+        }
     }
 
     @objc private func changePlatform() {
@@ -267,6 +338,7 @@ final class InstallSheet: NSViewController {
             dismiss(nil)
             return
         }
+        updateRuntimeVisibility()
         if !hasCustomParent { parentFolder = offeredParent() }
         showLocation()
         refreshSize()
@@ -275,12 +347,24 @@ final class InstallSheet: NSViewController {
 
     @objc private func install() {
         let (product, model, folder, region, platform) = (product, model, folder, region, platform)
-        guard let languages, installButton.isEnabled else { return }
+        guard let languages, installButton.isEnabled, installTask == nil else { return }
         // Chosen with Change…: offered first from now on.
         let remembers = hasCustomParent, keepsAwake = keepAwakeCheckbox.state == .on
-        Task { await model.install(product, folder: folder, region: region, languages: languages, platform: platform,
-                                   remembersFolder: remembers, keepsMacAwake: keepsAwake) }
-        dismiss(nil)
+        let engine = platform == .windows && showsRuntimePicker ? chosenWindowsEngine : nil
+        let window = view.window
+        installButton.isEnabled = false
+        installTask = Task { [weak self] in
+            let started = await model.install(product, folder: folder, region: region, languages: languages, platform: platform,
+                                              remembersFolder: remembers, keepsMacAwake: keepsAwake,
+                                              windowsEngine: engine, consentWindow: window)
+            guard let self else { return }
+            self.installTask = nil
+            if started {
+                self.dismiss(nil)
+            } else if !Task.isCancelled {
+                self.showVolume()
+            }
+        }
     }
 
     private static func formLabel(_ text: String) -> NSTextField {
