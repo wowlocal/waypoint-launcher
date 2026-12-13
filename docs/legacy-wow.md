@@ -32,7 +32,9 @@ names no `gxApi`, so a graphics API the player chose is kept.
 - The located clients are listed in their own **Older World of Warcraft** group
   below Blizzard's games and Available Games, in release order. The group
   appears only once a client is located, holds only located clients, and can be
-  collapsed. Each row is named after its release and shows its patch.
+  collapsed. Each row is named after its release and shows its patch; its
+  tooltip gives the build. The Dock and menu bar menus list them in their own
+  section too.
 - Locating, listing and Server Settings never download anything, and the app
   bundle carries no engine or game data (`WINDOWS_RUNTIME=none` is how the
   review bundle was built; legacy releases never use the bundled runtime).
@@ -43,13 +45,19 @@ names no `gxApi`, so a graphics API the player chose is kept.
   progress. A verified engine is reused without a request.
 - Concurrent first Plays of different releases join one engine download
   (`SharedPreparation`, keyed by cache, version and digest) and each row sees
-  its progress; a `flock` on the cache covers other Waypoint processes. Nothing
-  else is serialized: each release has its own launch lease and prefix, so
-  different releases start and run side by side, and other downloads continue
-  meanwhile. A second start of the *same* release is refused with a message
-  that names it.
-- Before starting a release with none of its clients running, Waypoint stops a
-  `wineserver` left in that release's prefix (for example after a force quit).
+  its progress. A Play that is cancelled stops waiting at once; the download
+  finishes into the cache for the next Play. Another Waypoint process filling
+  the same cache is waited for (a `flock` on it). Nothing else is serialized:
+  each release has its own launch lease and prefix, so different releases
+  start and run side by side, other downloads continue meanwhile, and Server
+  Settings holds only its own release. A second start of the *same* release
+  is refused with a message that names it.
+- Before starting a release with none of its clients running (checked again
+  right before), Waypoint stops a `wineserver` left in that release's prefix,
+  for example after a force quit.
+- A running client is matched to its release by its working folder; one whose
+  folder no longer identifies (moved or replaced while running) counts as
+  every release until it quits.
 
 ## Evidence
 

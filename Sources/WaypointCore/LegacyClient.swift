@@ -169,7 +169,7 @@ public enum LegacyClient {
             case .changed:
                 return "This folder now holds a different version of World of Warcraft. Waypoint has updated your library."
             case .noneSupported(let folder):
-                return "None of the folders in “\(folder)” has a supported version. Waypoint supports the Windows releases \(LegacyClient.supportedPatches)."
+                return "None of the folders in “\(folder)” has a complete copy of a supported version. Waypoint supports the Windows releases \(LegacyClient.supportedPatches)."
             }
         }
     }

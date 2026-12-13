@@ -9,6 +9,8 @@ import WaypointCore
 enum GameMenuItems {
     static func add(to menu: NSMenu, model: AppModel) {
         var play: [NSMenuItem] = [], update: [NSMenuItem] = [], downloading: [NSMenuItem] = []
+        // Older WoW releases for other servers keep to their own section, as in the library.
+        var legacy: [NSMenuItem] = []
         for game in model.recentlyPlayedFirst(model.games) where game.isSupported {
             if let item = downloadItem(uid: game.id, name: game.displayName, phase: model.phase(of: game), model: model) {
                 downloading.append(item)
@@ -19,13 +21,14 @@ enum GameMenuItems {
                 })
             } else {
                 let title = model.running.contains(game.id) ? "\(game.displayName) (running)" : game.displayName
-                play.append(ActionItem(title, enabled: model.canPlay(game)) { [model] in
+                let item = ActionItem(title, enabled: model.canPlay(game)) { [model] in
                     // A Windows game has no app for macOS to bring forward:
                     // Waypoint does it, and only while it's the active app,
                     // which a Dock or menu bar click doesn't make it.
                     if game.install.platform == .windows { NSApp.bringToFront() }
                     Task { await model.play(game) }
-                })
+                }
+                if game.install.isLegacyClient { legacy.append(item) } else { play.append(item) }
             }
         }
         for product in model.installable {
@@ -35,6 +38,7 @@ enum GameMenuItems {
             }
         }
         addSection("Play", play, to: menu)
+        addSection("Older World of Warcraft", legacy, to: menu)
         addSection("Update", update, to: menu)
         addSection("Downloads", downloading, to: menu)
     }

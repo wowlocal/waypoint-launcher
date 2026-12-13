@@ -116,7 +116,8 @@ final class AppModel {
     /// Rows that failed only because another start held their release: they
     /// clear when a Waypoint-started legacy client exits.
     @ObservationIgnored private var legacyBusyRows: Set<String> = []
-    private var editingLegacyServer = false
+    /// The legacy client whose Server Settings sheet is open: only it can't start.
+    private var editingLegacyServer: String?
     @ObservationIgnored private var windowsObservers: [Int32: any DispatchSourceProcess] = [:]
     /// Game uid -> phase, so each row shows its own progress.
     private(set) var phases: [String: Phase] = [:]
@@ -258,7 +259,7 @@ final class AppModel {
                 return found
             }.value
         } catch {
-            let title = (error as? LegacyClient.LocationError)?.title ?? "No supported World of Warcraft version found"
+            let title = (error as? LegacyClient.LocationError)?.title ?? "Couldn’t add this folder"
             showAlert(title, errorMessage(error), in: window)
             return
         }
@@ -329,6 +330,9 @@ final class AppModel {
         // what was removed keeps it from listing the game again.
         try? library.stateStore.remove(game.install)
         updates.removeValue(forKey: game.id)
+        // Another copy of an older release located later takes the same id:
+        // it starts without this one's error.
+        if game.install.isLegacyClient, case .failed = phases[game.id] { phases[game.id] = .idle }
         forgetAutomaticUpdates(for: game.id)
         locationsChanged()
     }
@@ -1820,7 +1824,7 @@ final class AppModel {
 
     /// Also while another game is uninstalled from its folder.
     func isBusy(_ game: Game) -> Bool {
-        (game.install.isLegacyClient && editingLegacyServer) || isBusy(uid: game.id) || uninstallingFolders.contains(Self.folderKey(game.install.installPath))
+        (game.install.isLegacyClient && editingLegacyServer == game.install.installPath) || isBusy(uid: game.id) || uninstallingFolders.contains(Self.folderKey(game.install.installPath))
     }
 
     /// Only one sign-in at a time: the login window and the hidden web view
@@ -2051,17 +2055,30 @@ final class AppModel {
             Log.notice(.launch, "spawned", nil, ["game": game.displayName, "pid": pid, "build": edition.build,
                                                     "backend": edition.graphics.rawValue])
         } catch {
+            if case LegacyClient.LocationError.changed = error {
+                // Another release is in its folder now, and gets its row from
+                // a rescan (remembered folders are re-read off the main thread).
+                // The rows of a release share an id, so the explanation goes
+                // in a sheet rather than on a row another folder may take.
+                phases[game.id] = .idle
+                reload()
+                scanOffMainThreadOnce()
+                let alert = NSAlert()
+                alert.messageText = LegacyClient.LocationError.changed.title
+                alert.informativeText = errorMessage(error)
+                if NSApp.isActive, let window = NSApp.mainWindow { alert.beginSheetModal(for: window, completionHandler: nil) }
+                else { alert.runModalInFront() }
+                return
+            }
             phases[game.id] = .failed(errorMessage(error))
             if case LegacyRuntime.Failure.busy = error { legacyBusyRows.insert(game.id) }
-            // Another release now in its folder gets its own row.
-            if case LegacyClient.LocationError.changed = error { reload() }
         }
     }
 
     func editServerSettings(for game: Game, in window: NSWindow) async {
         guard let edition = game.install.legacyEdition, game.isInstalled, !isBusy(game), !isRunning(game) else { return }
-        editingLegacyServer = true
-        defer { editingLegacyServer = false }
+        editingLegacyServer = game.install.installPath
+        defer { editingLegacyServer = nil }
         let directory = URL(fileURLWithPath: game.install.installPath)
         do {
             let settings = try await Task.detached { try LegacyServerSettings.load(from: directory) }.value

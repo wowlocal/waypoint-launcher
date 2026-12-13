@@ -149,7 +149,8 @@ final class GameCell: NSView {
         let app = game.appURL ?? (game.install.productCode == "hero" ? model.heroesEdition(.macOS)?.appURL : nil)
         // A drive that isn't connected isn't asked for an icon.
         // An older WoW release's own program carries its release's icon.
-        let executable = game.install.isLegacyClient ? "Wow.exe" : WindowsTitle.forInstall(game.install)?.executablePath
+        let executable = game.install.legacyEdition.map { $0 == .vanilla ? "WoW.exe" : "Wow.exe" }  // as each release ships it
+            ?? WindowsTitle.forInstall(game.install)?.executablePath
         let windows = game.isOffline ? nil : executable.map {
             URL(fileURLWithPath: game.install.installPath).appendingPathComponent($0)
         }

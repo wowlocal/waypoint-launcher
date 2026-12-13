@@ -55,6 +55,7 @@ public enum LegacyRuntime {
     }
 
     static func launch(_ edition: LegacyClient.Edition, in directory: URL, home: URL, fetch: Mach9Release.Fetch? = nil,
+                       release: Mach9Release = .qualified,
                        progress: @escaping @Sendable (UpdateProgress) -> Void = { _ in }) async throws -> Int32 {
         guard isHostSupported else { throw Failure.unsupported(edition) }
         _ = try LegacyClient.executable(in: directory, edition: edition)
@@ -73,13 +74,19 @@ public enum LegacyRuntime {
         }
         try privateDirectory(engines)
         // Shared by every edition; concurrent first starts share one download.
-        let engine = try await Mach9Release.qualified.prepare(in: engines, fetch: fetch, progress: progress)
+        let engine = try await release.prepare(in: engines, fetch: fetch, progress: progress)
         let wine = engine.appendingPathComponent("bin/wine")
         let prefix = home.appendingPathComponent(prefixName(for: edition), isDirectory: true)
         try privateDirectory(prefix)
         let env = environment(prefix: prefix)
-        // No client of this edition is running, so anything left in its prefix
-        // (a client that was force quit) is stale and would hold up the start.
+        // The download can take minutes: check again just before stopping
+        // what is left in this release's prefix (a client that was force
+        // quit), which would otherwise hold up the start.
+        let now = RunningProcesses.executables()
+        guard running(in: directory, processes: now).isEmpty,
+              running(edition, engines: engines, processes: now).isEmpty else {
+            throw Failure.busy(edition)
+        }
         try? await ChildCommand.run(executable: engine.appendingPathComponent("bin/wineserver"), arguments: ["-k"],
                                     directory: prefix, environment: env, timeout: 15)
         let ready = prefix.appendingPathComponent(".waypoint-mach9-v0.4.0")
@@ -214,8 +221,8 @@ struct Mach9Release: Sendable {
                               progress: @escaping @Sendable (UpdateProgress) -> Void) async throws -> URL {
         let fm = FileManager.default
         let destination = cache.appendingPathComponent("mach9-" + version, isDirectory: true)
-        // Another Waypoint process may be filling the same cache.
-        let lease = try PrefixLease(file: cache.appendingPathComponent(".lock"))
+        // Another Waypoint process may be filling the same cache: wait for it.
+        let lease = try await Self.cacheLease(cache.appendingPathComponent(".lock"))
         defer { lease.release() }
         if (try? Self.digest(destination)) == treeHash { return destination }
         try Task.checkCancellation()
@@ -251,12 +258,24 @@ struct Mach9Release: Sendable {
         return destination
     }
 
+    /// Waits while another process holds the cache, without blocking a thread.
+    private static func cacheLease(_ file: URL) async throws -> PrefixLease {
+        while true {
+            if let lease = try? PrefixLease(file: file) { return lease }
+            // Held elsewhere, or not openable at all, which waiting won't fix.
+            let probe = open(file.path, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard probe >= 0 else { throw LegacyRuntime.Failure.prefixSetup }
+            close(probe)
+            try await Task.sleep(for: .milliseconds(250))
+        }
+    }
+
     private static let download: Fetch = { release, progress in
         try await NetworkRetry().run { _ in
             var request = URLRequest(url: release.url)
             request.timeoutInterval = 120
             let transfer = DownloadTransfer(limiter: .shared, maximumBytes: release.bytes) { done, _ in
-                progress(UpdateProgress(completedBytes: UInt64(max(0, done)), totalBytes: UInt64(release.bytes),
+                progress(UpdateProgress(completedBytes: UInt64(min(release.bytes, max(0, done))), totalBytes: UInt64(release.bytes),
                                         completedFiles: 0, totalFiles: 1))
             }
             let (file, response) = try await transfer.download(session: .shared, request: request)
@@ -299,50 +318,75 @@ struct Mach9Release: Sendable {
 }
 
 /// One in-flight preparation per key. Later callers join it instead of starting
-/// another download, and are told its latest progress at once.
+/// another download, and are told its latest progress at once. A caller that
+/// is cancelled stops waiting at once; the download goes on for the others,
+/// and, when there are none, still finishes into the cache for the next Play.
 final class SharedPreparation: @unchecked Sendable {
     static let engines = SharedPreparation()
 
     typealias Progress = @Sendable (UpdateProgress) -> Void
 
     private final class Entry: @unchecked Sendable {
-        var task: Task<URL, Error>?
         var observers: [UUID: Progress] = [:]
+        var waiters: [UUID: CheckedContinuation<URL, Error>] = [:]
         var latest: UpdateProgress?
     }
 
     private let lock = NSLock()
     private var inFlight: [String: Entry] = [:]
 
-    /// The number of preparations running now, for tests.
-    var count: Int { lock.withLock { inFlight.count } }
+    /// Whether a preparation for `key` is running, for tests.
+    func isRunning(_ key: String) -> Bool { lock.withLock { inFlight[key] != nil } }
 
     func run(key: String, progress: @escaping Progress,
              work: @escaping @Sendable (@escaping Progress) async throws -> URL) async throws -> URL {
         let id = UUID()
-        let (entry, latest): (Entry, UpdateProgress?) = lock.withLock {
-            if let entry = inFlight[key] {
-                entry.observers[id] = progress
-                return (entry, entry.latest)
-            }
-            let entry = Entry()
-            entry.observers[id] = progress
-            inFlight[key] = entry
-            // Detached: one caller going away must not cancel the others' download.
-            entry.task = Task.detached { [self] in
-                defer { lock.withLock { if inFlight[key] === entry { inFlight[key] = nil } } }
-                return try await work { update in
-                    let observers = self.lock.withLock {
-                        entry.latest = update
-                        return Array(entry.observers.values)
+        defer { lock.withLock { inFlight[key]?.observers[id] = nil } }
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<URL, Error>) in
+                let (latest, start): (UpdateProgress?, Entry?) = lock.withLock {
+                    if Task.isCancelled {
+                        continuation.resume(throwing: CancellationError())
+                        return (nil, nil)
                     }
-                    for observer in observers { observer(update) }
+                    if let entry = inFlight[key] {
+                        entry.observers[id] = progress
+                        entry.waiters[id] = continuation
+                        return (entry.latest, nil)
+                    }
+                    let entry = Entry()
+                    entry.observers[id] = progress
+                    entry.waiters[id] = continuation
+                    inFlight[key] = entry
+                    return (nil, entry)
+                }
+                if let latest { progress(latest) }
+                guard let entry = start else { return }
+                // Detached: no one caller's cancellation stops the others' download.
+                Task.detached { [self] in
+                    let result: Result<URL, Error>
+                    do {
+                        result = .success(try await work { update in
+                            let observers = self.lock.withLock {
+                                entry.latest = update
+                                return Array(entry.observers.values)
+                            }
+                            for observer in observers { observer(update) }
+                        })
+                    } catch {
+                        result = .failure(error)
+                    }
+                    let waiters = lock.withLock {
+                        if inFlight[key] === entry { inFlight[key] = nil }
+                        defer { entry.waiters.removeAll() }
+                        return Array(entry.waiters.values)
+                    }
+                    for waiter in waiters { waiter.resume(with: result) }
                 }
             }
-            return (entry, nil)
+        } onCancel: {
+            let waiter = lock.withLock { inFlight[key]?.waiters.removeValue(forKey: id) }
+            waiter?.resume(throwing: CancellationError())
         }
-        defer { lock.withLock { entry.observers[id] = nil } }
-        if let latest { progress(latest) }
-        return try await entry.task!.value
     }
 }
