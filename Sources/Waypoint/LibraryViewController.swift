@@ -12,6 +12,8 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
         case game(GameRowState)
         case installable(InstallableRowState)
         case availableHeader(count: Int, expanded: Bool)
+        /// Located older Windows WoW releases, kept apart from Blizzard's own games.
+        case legacyHeader(count: Int, expanded: Bool)
         /// `key`: the uid its install would have.
         case available(InstallableProduct, key: String, picture: URL?, icon: URL?)
 
@@ -23,6 +25,7 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
             case .game(let row): "title \(row.game.id)"
             case .installable(let row): "title \(row.uid)"
             case .availableHeader: "available header"
+            case .legacyHeader: "legacy header"
             case .available(_, let key, _, _): "title \(key)"
             }
         }
@@ -37,7 +40,7 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
             switch self {
             case .game: 0
             case .installable: 1
-            case .availableHeader: 2
+            case .availableHeader, .legacyHeader: 2
             case .available: 3
             }
         }
@@ -46,7 +49,7 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
             switch self {
             case .game(let row): row.banner != nil
             case .installable(let row): row.picture != nil
-            case .availableHeader, .available: false
+            case .availableHeader, .legacyHeader, .available: false
             }
         }
 
@@ -54,7 +57,7 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
         var isGame: Bool {
             switch self {
             case .game, .installable: true
-            case .availableHeader, .available: false
+            case .availableHeader, .legacyHeader, .available: false
             }
         }
 
@@ -74,7 +77,7 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
                 if case .failed = row.phase { return (false, false, true) }
                 if case .uninstalling = row.phase { return (false, false, false) }
                 return (false, true, false)
-            case .availableHeader, .available:
+            case .availableHeader, .legacyHeader, .available:
                 return (false, false, false)
             }
         }
@@ -103,6 +106,10 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
     /// is installed: Available Games is where installing starts.
     private var showsAvailableGames = UserDefaults.standard.object(forKey: "showsAvailableGames") as? Bool {
         didSet { UserDefaults.standard.set(showsAvailableGames, forKey: "showsAvailableGames") }
+    }
+    /// Open until the user closes it.
+    private var showsLegacyGames = UserDefaults.standard.object(forKey: "showsLegacyGames") as? Bool ?? true {
+        didSet { UserDefaults.standard.set(showsLegacyGames, forKey: "showsLegacyGames") }
     }
 
     private(set) lazy var toolbar: NSToolbar = {
@@ -208,7 +215,13 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
     /// Reads everything the window shows from the model, so `observeChanges`
     /// calls this again whenever any of it changes.
     private func render() {
-        var rows = model.games.map { Row.game(GameRowState($0, model: model)) }
+        // Older WoW releases located for other servers get their own group at
+        // the end; Blizzard's games and Available Games stay as they are.
+        let legacy = model.games.filter(\.install.isLegacyClient).sorted {
+            LegacyClient.Edition.allCases.firstIndex(of: $0.install.legacyEdition!)! < LegacyClient.Edition.allCases.firstIndex(of: $1.install.legacyEdition!)!
+        }
+        let official = model.games.filter { !$0.install.isLegacyClient }
+        var rows = official.map { Row.game(GameRowState($0, model: model)) }
         // The ones with no row above.
         var available: [Row] = []
         for product in model.installable {
@@ -224,9 +237,13 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
         // while nothing is installed, so a new library starts with it.
         if !available.isEmpty {
             // A HotS download has a game row of its own before it's installed.
-            let expanded = showsAvailableGames ?? (!model.games.contains(where: \.isInstalled) && model.unreadGames.isEmpty)
+            let expanded = showsAvailableGames ?? (!official.contains(where: \.isInstalled) && model.unreadGames.isEmpty)
             rows.append(.availableHeader(count: available.count, expanded: expanded))
             if expanded { rows += available }
+        }
+        if !legacy.isEmpty {
+            rows.append(.legacyHeader(count: legacy.count, expanded: showsLegacyGames))
+            if showsLegacyGames { rows += legacy.map { Row.game(GameRowState($0, model: model)) } }
         }
         show(rows)
 
@@ -357,10 +374,18 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
         case .installable(let state): (view as? InstallableCell)?.configure(state, model: model, showsSeparator: separated)
         case .availableHeader(let count, let expanded):
             let header = view as? AvailableHeaderCell
-            header?.configure(count: count, expanded: expanded)
+            header?.configure(title: "Available Games", count: count, expanded: expanded)
             header?.toggle = { [weak self] in
                 guard let self else { return }
                 self.showsAvailableGames = !expanded
+                self.render()
+            }
+        case .legacyHeader(let count, let expanded):
+            let header = view as? AvailableHeaderCell
+            header?.configure(title: "Older World of Warcraft", count: count, expanded: expanded)
+            header?.toggle = { [weak self] in
+                guard let self else { return }
+                self.showsLegacyGames = !expanded
                 self.render()
             }
         case .available(let product, _, let picture, let icon):
@@ -512,7 +537,7 @@ final class LibraryViewController: NSViewController, NSTableViewDataSource, NSTa
         let view: NSView = switch rows[row] {
         case .game: tableView.makeView(withIdentifier: GameCell.identifier, owner: nil) ?? GameCell()
         case .installable: tableView.makeView(withIdentifier: InstallableCell.identifier, owner: nil) ?? InstallableCell()
-        case .availableHeader: tableView.makeView(withIdentifier: AvailableHeaderCell.identifier, owner: nil) ?? AvailableHeaderCell()
+        case .availableHeader, .legacyHeader: tableView.makeView(withIdentifier: AvailableHeaderCell.identifier, owner: nil) ?? AvailableHeaderCell()
         case .available: tableView.makeView(withIdentifier: AvailableGameCell.identifier, owner: nil) ?? AvailableGameCell()
         }
         configure(view, at: row)

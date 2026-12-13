@@ -159,10 +159,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         Task { await model.locateInstalledGames(in: window) }
     }
 
-    @objc func locateWrath(_ sender: Any?) {
+    @objc func locateLegacyClient(_ sender: Any?) {
         showLibrary(nil)
         guard let window = libraryWindow else { return }
-        Task { await model.locateInstalledGames(in: window, wrathOnly: true) }
+        Task { await model.locateInstalledGames(in: window, legacyOnly: true) }
     }
 
     @objc func rescan(_ sender: Any?) {
@@ -232,7 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
         case #selector(checkForUpdates(_:)): true
         case #selector(updateAllGames(_:)): model.canUpdateAllGames
         case #selector(addAccount(_:)), #selector(signInAgain(_:)), #selector(signOut(_:)): !model.isSigningIn
-        case #selector(locateInstalledGames(_:)), #selector(locateWrath(_:)): !model.isLocatingGames
+        case #selector(locateInstalledGames(_:)), #selector(locateLegacyClient(_:)): !model.isLocatingGames
         default: true
         }
     }

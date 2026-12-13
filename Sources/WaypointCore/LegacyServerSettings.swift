@@ -2,9 +2,10 @@ import Darwin
 import Foundation
 
 /// A snapshot for the located legacy Windows client's Server Settings sheet.
-public struct WrathServerSettings: Sendable {
+public struct LegacyServerSettings: Sendable {
     public let address: String
-    public let locale: String
+    /// The active Data language folder, for releases that keep the realm list there.
+    public let locale: String?
     private let directory: URL
     private let file: URL
     private let contents: Data?
@@ -14,26 +15,37 @@ public struct WrathServerSettings: Sendable {
         guard let resolved = realpath(gameDirectory.path, nil) else { throw posixError() }
         defer { free(resolved) }
         let directory = URL(fileURLWithFileSystemRepresentation: resolved, isDirectory: true, relativeTo: nil)
-        _ = try WrathClient.executable(in: directory)
-        let data = try child("Data", in: directory)
+        let edition = try LegacyClient.identify(in: directory).edition
         let wtf = try child("WTF", in: directory)
         let config = try child("Config.wtf", in: wtf)
         let configBytes = try read(config)
-        let locales = try FileManager.default.contentsOfDirectory(atPath: data.path).filter(TagLanguages.isLocale)
-        let locale: String
-        if let configured = WTFSetting.locale.value(in: configBytes), !configured.isEmpty {
-            guard let match = locales.first(where: { $0.caseInsensitiveCompare(configured) == .orderedSame }) else {
-                throw SettingsError.missingLocale
+        let list: URL, locale: String?
+        switch edition.realmList {
+        case .config:
+            // 5.4.8 ignores realmlist.wtf files; Config.wtf is the only source.
+            let address = WTFSetting.realm.value(in: configBytes) ?? ""
+            return Self(address: address, locale: nil, directory: directory, file: config, contents: configBytes)
+        case .gameFolder:
+            list = try child("realmlist.wtf", in: directory)
+            locale = nil
+        case .activeLocale:
+            let data = try child("Data", in: directory)
+            let locales = try FileManager.default.contentsOfDirectory(atPath: data.path).filter(TagLanguages.isLocale)
+            let active: String
+            if let configured = WTFSetting.locale.value(in: configBytes), !configured.isEmpty {
+                guard let match = locales.first(where: { $0.caseInsensitiveCompare(configured) == .orderedSame }) else {
+                    throw SettingsError.missingLocale
+                }
+                active = match
+            } else {
+                guard locales.count == 1, let installed = locales.first else { throw SettingsError.missingLocale }
+                active = installed
             }
-            locale = match
-        } else {
-            guard locales.count == 1, let installed = locales.first else { throw SettingsError.missingLocale }
-            locale = installed
+            list = try child("realmlist.wtf", in: data.appendingPathComponent(active))
+            locale = active
         }
-        let localeFolder = data.appendingPathComponent(locale)
-        let list = try child("realmlist.wtf", in: localeFolder)
         let listBytes = try read(list)
-        // Build 12340 uses the active locale's realmlist even when Config.wtf names a different host.
+        // These builds use realmlist.wtf even when Config.wtf names a different host.
         if let address = WTFSetting.realm.value(in: listBytes) {
             return Self(address: address, locale: locale, directory: directory, file: list, contents: listBytes)
         }
@@ -108,7 +120,16 @@ public struct WrathServerSettings: Sendable {
     }
 
     private func replace(with updated: Data) throws {
-        let parent = open(file.deletingLastPathComponent().path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        let folder = file.deletingLastPathComponent()
+        if contents == nil, folder.lastPathComponent == "WTF",
+           folder.deletingLastPathComponent().standardizedFileURL.path == directory.standardizedFileURL.path {
+            // A client that has never run has no WTF folder yet; it would create the same one.
+            let game = open(directory.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard game >= 0 else { throw Self.posixError() }
+            defer { close(game) }
+            guard mkdirat(game, "WTF", 0o755) == 0 || errno == EEXIST else { throw Self.posixError() }
+        }
+        let parent = open(folder.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
         guard parent >= 0 else { throw Self.posixError() }
         defer { close(parent) }
         let name = file.lastPathComponent
@@ -152,6 +173,7 @@ public struct WrathServerSettings: Sendable {
 private struct WTFSetting {
     static let locale = WTFSetting("locale")
     static let realm = WTFSetting("realmlist")
+    static let graphicsAPI = WTFSetting("gxApi")
     private let expression: NSRegularExpression
     private init(_ key: String) {
         expression = try! NSRegularExpression(pattern: #"(?im)^[ \t]*set[ \t]+"# + key + ##"[ \t]+(?:"([^"\r\n]*)"|([^ \t\r\n"#]+))"##)
@@ -190,5 +212,17 @@ private struct WTFSetting {
             for match in matches.reversed() { result.replaceSubrange(match, with: value.utf8) }
         }
         return result
+    }
+}
+
+extension LegacyServerSettings {
+    /// The graphics API the player's Config.wtf names, if any. Read before launch.
+    static func configuredGraphicsAPI(in gameDirectory: URL) -> String? {
+        guard let resolved = realpath(gameDirectory.path, nil) else { return nil }
+        defer { free(resolved) }
+        let directory = URL(fileURLWithFileSystemRepresentation: resolved, isDirectory: true, relativeTo: nil)
+        guard let wtf = try? child("WTF", in: directory), let config = try? child("Config.wtf", in: wtf),
+              let bytes = try? read(config), let api = WTFSetting.graphicsAPI.value(in: bytes), !api.isEmpty else { return nil }
+        return api
     }
 }

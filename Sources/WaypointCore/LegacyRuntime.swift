@@ -2,8 +2,9 @@ import CryptoKit
 import Darwin
 import Foundation
 
-/// Launches a located Wrath client through its own ARM64 Wine engine and prefix.
-public enum WrathRuntime {
+/// Launches a located legacy client through Waypoint's own ARM64 Wine engine,
+/// with one prefix per edition so the releases never share Windows settings.
+public enum LegacyRuntime {
     public static var isHostSupported: Bool {
         #if arch(arm64)
         ProcessInfo.processInfo.isOperatingSystemAtLeast(.init(majorVersion: 26, minorVersion: 4, patchVersion: 0))
@@ -12,52 +13,75 @@ public enum WrathRuntime {
         #endif
     }
 
-    enum Failure: Error, LocalizedError {
-        case unsupported, invalidEngine, prefixSetup, missingSystemFiles, busy, startup
+    public enum Failure: Error, LocalizedError, Equatable {
+        case unsupported(LegacyClient.Edition), invalidEngine, prefixSetup, missingSystemFiles,
+             busy(LegacyClient.Edition), startup(LegacyClient.Edition)
 
-        var errorDescription: String? {
+        public var errorDescription: String? {
             switch self {
-            case .unsupported: "Wrath of the Lich King requires an Apple silicon Mac with macOS 26.4 or later."
-            case .invalidEngine: "The Wrath runtime could not be verified. Try again to download a fresh copy."
-            case .prefixSetup: "Wine could not prepare the Wrath prefix. Check free disk space and write access to Waypoint’s Application Support folder, then try Play again."
-            case .missingSystemFiles: "Wine could not install its Windows system files. Check free space and write access, or use a shorter home folder path, then try Play again."
-            case .busy: "Wrath of the Lich King is already running or starting."
-            case .startup: "The Wrath client could not be started."
+            case .unsupported(let edition): "\(edition.shortName) requires an Apple silicon Mac with macOS 26.4 or later."
+            case .invalidEngine: "Waypoint couldn’t verify the Windows runtime for this game. Try Play again to download a fresh copy."
+            case .prefixSetup: "Waypoint couldn’t prepare Windows for this game. Check free disk space and write access to Waypoint’s Application Support folder, then try Play again."
+            case .missingSystemFiles: "Waypoint couldn’t install the Windows system files for this game. Check free space and write access, or use a shorter home folder path, then try Play again."
+            case .busy(let edition): "\(edition.shortName) is already running or starting. Quit it, then try Play again."
+            case .startup(let edition): "\(edition.shortName) closed before it finished starting. Try Play again."
             }
         }
     }
 
+    /// Named before the other editions were supported. Every edition shares its
+    /// engine cache, and Wrath keeps its original prefix.
     static var home: URL { WindowsRuntime.support.appendingPathComponent("Wrath", isDirectory: true) }
+
+    static func prefixName(for edition: LegacyClient.Edition) -> String {
+        edition == .wrath ? "prefix-v1" : "prefix-\(edition.rawValue)-v1"
+    }
+
+    /// Cataclysm uses Direct3D 9 unless Config.wtf names an API; the measured
+    /// profile is Direct3D 11. The client then saves that choice itself, and
+    /// an API the player chose in Config.wtf is left alone.
+    static func arguments(for edition: LegacyClient.Edition, configuredAPI: String?) -> [String] {
+        edition.graphics == .direct3D11 && configuredAPI == nil ? ["-d3d11"] : []
+    }
 
     public static func running(in directory: URL, processes: [(pid: pid_t, path: String)]? = nil) -> [Int32] {
         WineProcesses.matching(in: directory, runtime: nil,
                                names: ["wow.exe"], processes: processes)
     }
 
-    public static func launch(in directory: URL,
+    public static func launch(_ edition: LegacyClient.Edition, in directory: URL,
                               progress: @escaping @Sendable (UpdateProgress) -> Void = { _ in }) async throws -> Int32 {
-        try await launch(in: directory, home: home, progress: progress)
+        try await launch(edition, in: directory, home: home, progress: progress)
     }
 
-    static func launch(in directory: URL, home: URL, fetch: Mach9Release.Fetch? = nil,
+    static func launch(_ edition: LegacyClient.Edition, in directory: URL, home: URL, fetch: Mach9Release.Fetch? = nil,
                        progress: @escaping @Sendable (UpdateProgress) -> Void = { _ in }) async throws -> Int32 {
-        guard isHostSupported else { throw Failure.unsupported }
-        _ = try WrathClient.executable(in: directory)
+        guard isHostSupported else { throw Failure.unsupported(edition) }
+        _ = try LegacyClient.executable(in: directory, edition: edition)
         try privateDirectory(home)
-        let lease = try PrefixLease(file: home.appendingPathComponent("launch.lock"))
+        // One lease per edition: different releases prepare and run side by side,
+        // and only a second start of the same release is refused.
+        let lease: PrefixLease
+        do { lease = try PrefixLease(file: home.appendingPathComponent("launch-\(prefixName(for: edition)).lock")) }
+        catch { throw Failure.busy(edition) }
         defer { lease.release() }
         let engines = home.appendingPathComponent("Engines", isDirectory: true)
         let processes = RunningProcesses.executables()
         guard running(in: directory, processes: processes).isEmpty,
-              WineProcesses.matching(in: nil, runtime: engines, names: ["wow.exe"], processes: processes).isEmpty else {
-            throw Failure.busy
+              running(edition, engines: engines, processes: processes).isEmpty else {
+            throw Failure.busy(edition)
         }
         try privateDirectory(engines)
+        // Shared by every edition; concurrent first starts share one download.
         let engine = try await Mach9Release.qualified.prepare(in: engines, fetch: fetch, progress: progress)
         let wine = engine.appendingPathComponent("bin/wine")
-        let prefix = home.appendingPathComponent("prefix-v1", isDirectory: true)
+        let prefix = home.appendingPathComponent(prefixName(for: edition), isDirectory: true)
         try privateDirectory(prefix)
         let env = environment(prefix: prefix)
+        // No client of this edition is running, so anything left in its prefix
+        // (a client that was force quit) is stale and would hold up the start.
+        try? await ChildCommand.run(executable: engine.appendingPathComponent("bin/wineserver"), arguments: ["-k"],
+                                    directory: prefix, environment: env, timeout: 15)
         let ready = prefix.appendingPathComponent(".waypoint-mach9-v0.4.0")
         let complete = try resetIncompleteSetup(in: prefix)
         if !complete || !FileManager.default.fileExists(atPath: ready.path)
@@ -77,9 +101,11 @@ public enum WrathRuntime {
         }
         try Task.checkCancellation()
         // The user may have moved or replaced the client during the component download.
-        let game = try WrathClient.executable(in: directory)
-        guard running(in: directory).isEmpty else { throw Failure.busy }
-        let pid = try Spawn.detached(executable: wine, arguments: [game.path], workingDirectory: directory, environment: env)
+        let game = try LegacyClient.executable(in: directory, edition: edition)
+        guard running(in: directory).isEmpty else { throw Failure.busy(edition) }
+        let launchArguments = arguments(for: edition, configuredAPI: LegacyServerSettings.configuredGraphicsAPI(in: directory))
+        let pid = try Spawn.detached(executable: wine, arguments: [game.path] + launchArguments,
+                                     workingDirectory: directory, environment: env)
         // A spawned game is independent of the UI task. Finish identifying it
         // even if the starter is cancelled immediately after posix_spawn.
         return try await Task.detached {
@@ -90,8 +116,17 @@ public enum WrathRuntime {
                 if kill(pid, 0) != 0 && errno == ESRCH { break }
                 try await Task.sleep(for: .milliseconds(150))
             }
-            throw Failure.startup
+            throw Failure.startup(edition)
         }.value
+    }
+
+    /// The same release started by Waypoint from any folder: it would share this edition's prefix.
+    static func running(_ edition: LegacyClient.Edition, engines: URL,
+                        processes: [(pid: pid_t, path: String)]) -> [Int32] {
+        WineProcesses.matching(in: nil, runtime: engines, names: ["wow.exe"], processes: processes).filter { pid in
+            guard let folder = WineProcesses.currentDirectory(of: pid) else { return true }
+            return (try? LegacyClient.identify(in: folder).edition) ?? edition == edition
+        }
     }
 
     /// Wine can leave its installation timestamp behind on a failed first boot.
@@ -121,6 +156,9 @@ public enum WrathRuntime {
     static func environment(prefix: URL, inherited: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
         // Keep host localization and temp directories. Other Wine installations and
         // Waypoint's Battle.net launch credentials have no part in this login flow.
+        // The same environment was measured best for every edition: the Direct3D 9
+        // releases use mtld3d with an uncapped runtime, and the Direct3D 11 ones
+        // keep Mach9's DXMT defaults, which pace frames to the display.
         var env = inherited.filter { ["HOME", "USER", "LOGNAME", "TMPDIR", "LANG"].contains($0.key) || $0.key.hasPrefix("LC_") }
         env["PATH"] = "/usr/bin:/bin:/usr/sbin:/sbin"
         env["WINEPREFIX"] = prefix.path
@@ -159,28 +197,45 @@ struct Mach9Release: Sendable {
         treeHash: "6146bb936c38b20aecc529c443fbd4cc37a5ed44fe53ff8c9006625819041954"
     )
 
+    /// Returns the verified engine, downloading it only when the cache doesn't
+    /// verify. Concurrent requests for the same engine in the same cache join one
+    /// download and verification, and each sees its progress.
     func prepare(in cache: URL, fetch: Fetch? = nil,
                  progress: @escaping @Sendable (UpdateProgress) -> Void) async throws -> URL {
+        let key = cache.standardizedFileURL.path + "\0" + version + "\0" + treeHash
+        let engine = try await SharedPreparation.engines.run(key: key, progress: progress) { progress in
+            try await prepareAlone(in: cache, fetch: fetch, progress: progress)
+        }
+        try Task.checkCancellation()
+        return engine
+    }
+
+    private func prepareAlone(in cache: URL, fetch: Fetch?,
+                              progress: @escaping @Sendable (UpdateProgress) -> Void) async throws -> URL {
         let fm = FileManager.default
         let destination = cache.appendingPathComponent("mach9-" + version, isDirectory: true)
+        // Another Waypoint process may be filling the same cache.
+        let lease = try PrefixLease(file: cache.appendingPathComponent(".lock"))
+        defer { lease.release() }
         if (try? Self.digest(destination)) == treeHash { return destination }
         try Task.checkCancellation()
+        Log.notice(.launch, "legacy_engine_download", nil, ["version": version, "bytes": bytes])
         progress(UpdateProgress(completedBytes: 0, totalBytes: UInt64(bytes), completedFiles: 0, totalFiles: 1))
         let archive = try await (fetch ?? Self.download)(self, progress)
         defer { try? fm.removeItem(at: archive) }
         guard try archive.resourceValues(forKeys: [.fileSizeKey]).fileSize == Int(bytes),
-              try WindowsRuntime.sha256(archive) == archiveHash else { throw WrathRuntime.Failure.invalidEngine }
+              try WindowsRuntime.sha256(archive) == archiveHash else { throw LegacyRuntime.Failure.invalidEngine }
         try Task.checkCancellation()
         let staging = cache.appendingPathComponent(".extract", isDirectory: true)
-        // The caller holds the Wrath launch lock. Clean only our own interrupted extraction.
+        // The cache lock is held. Clean only our own interrupted extraction.
         if (try? fm.attributesOfItem(atPath: staging.path)) != nil { try fm.removeItem(at: staging) }
-        try WrathRuntime.privateDirectory(staging)
+        try LegacyRuntime.privateDirectory(staging)
         defer { try? fm.removeItem(at: staging) }
         try await ChildCommand.run(executable: URL(fileURLWithPath: "/usr/bin/tar"),
                                    arguments: ["-xpf", archive.path, "-C", staging.path],
                                    directory: staging, environment: ["PATH": "/usr/bin:/bin"], timeout: 180)
         let wine = staging.appendingPathComponent("wine", isDirectory: true)
-        guard try Self.digest(wine) == treeHash else { throw WrathRuntime.Failure.invalidEngine }
+        guard try Self.digest(wine) == treeHash else { throw LegacyRuntime.Failure.invalidEngine }
         try Task.checkCancellation()
         if (try? fm.attributesOfItem(atPath: destination.path)) != nil {
             // The replacement is complete and verified. Swap it atomically; the
@@ -191,6 +246,7 @@ struct Mach9Release: Sendable {
         } else {
             try fm.moveItem(at: wine, to: destination)
         }
+        Log.notice(.launch, "legacy_engine_ready", nil, ["version": version])
         progress(UpdateProgress(completedBytes: UInt64(bytes), totalBytes: UInt64(bytes), completedFiles: 1, totalFiles: 1))
         return destination
     }
@@ -217,7 +273,7 @@ struct Mach9Release: Sendable {
     static func digest(_ root: URL) throws -> String {
         let fm = FileManager.default
         guard try fm.attributesOfItem(atPath: root.path)[.type] as? FileAttributeType == .typeDirectory else {
-            throw WrathRuntime.Failure.invalidEngine
+            throw LegacyRuntime.Failure.invalidEngine
         }
         let names = try fm.subpathsOfDirectory(atPath: root.path).sorted { $0.utf8.lexicographicallyPrecedes($1.utf8) }
         var hash = SHA256()
@@ -233,11 +289,60 @@ struct Mach9Release: Sendable {
                 kind = "f"; contents = try WindowsRuntime.sha256(file)
             case .typeSymbolicLink:
                 kind = "l"; contents = try fm.destinationOfSymbolicLink(atPath: file.path)
-            default: throw WrathRuntime.Failure.invalidEngine
+            default: throw LegacyRuntime.Failure.invalidEngine
             }
-            guard let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue else { throw WrathRuntime.Failure.invalidEngine }
+            guard let mode = (attrs[.posixPermissions] as? NSNumber)?.intValue else { throw LegacyRuntime.Failure.invalidEngine }
             hash.update(data: Data("\(kind)\0\(name)\0\(mode & 0o777)\0\(contents)\0".utf8))
         }
         return hash.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+}
+
+/// One in-flight preparation per key. Later callers join it instead of starting
+/// another download, and are told its latest progress at once.
+final class SharedPreparation: @unchecked Sendable {
+    static let engines = SharedPreparation()
+
+    typealias Progress = @Sendable (UpdateProgress) -> Void
+
+    private final class Entry: @unchecked Sendable {
+        var task: Task<URL, Error>?
+        var observers: [UUID: Progress] = [:]
+        var latest: UpdateProgress?
+    }
+
+    private let lock = NSLock()
+    private var inFlight: [String: Entry] = [:]
+
+    /// The number of preparations running now, for tests.
+    var count: Int { lock.withLock { inFlight.count } }
+
+    func run(key: String, progress: @escaping Progress,
+             work: @escaping @Sendable (@escaping Progress) async throws -> URL) async throws -> URL {
+        let id = UUID()
+        let (entry, latest): (Entry, UpdateProgress?) = lock.withLock {
+            if let entry = inFlight[key] {
+                entry.observers[id] = progress
+                return (entry, entry.latest)
+            }
+            let entry = Entry()
+            entry.observers[id] = progress
+            inFlight[key] = entry
+            // Detached: one caller going away must not cancel the others' download.
+            entry.task = Task.detached { [self] in
+                defer { lock.withLock { if inFlight[key] === entry { inFlight[key] = nil } } }
+                return try await work { update in
+                    let observers = self.lock.withLock {
+                        entry.latest = update
+                        return Array(entry.observers.values)
+                    }
+                    for observer in observers { observer(update) }
+                }
+            }
+            return (entry, nil)
+        }
+        defer { lock.withLock { entry.observers[id] = nil } }
+        if let latest { progress(latest) }
+        return try await entry.task!.value
     }
 }

@@ -144,8 +144,10 @@ final class GameCell: NSView {
         let game = state.game
         let app = game.appURL ?? (game.install.productCode == "hero" ? model.heroesEdition(.macOS)?.appURL : nil)
         // A drive that isn't connected isn't asked for an icon.
-        let windows = game.isOffline ? nil : WindowsTitle.forInstall(game.install).map {
-            URL(fileURLWithPath: game.install.installPath).appendingPathComponent($0.executablePath)
+        // An older WoW release's own program carries its release's icon.
+        let executable = game.install.isLegacyClient ? "Wow.exe" : WindowsTitle.forInstall(game.install)?.executablePath
+        let windows = game.isOffline ? nil : executable.map {
+            URL(fileURLWithPath: game.install.installPath).appendingPathComponent($0)
         }
         let path = app?.path ?? windows?.path
         if icon.image == nil || iconPath != path {
@@ -169,7 +171,9 @@ final class GameCell: NSView {
         } else {
             edition?.isHidden = true
         }
-        let versionTooltip = game.install.version.map { "Version \($0)" }
+        // The full name too: a long release name can be cut short in the row.
+        let versionTooltip = game.install.legacyEdition.map { "\($0.displayName), version \($0.patch) (build \($0.build))" }
+            ?? game.install.version.map { "Version \($0)" }
         if name.toolTip != versionTooltip { name.toolTip = versionTooltip }
 
         var fraction: Double?
@@ -222,8 +226,8 @@ final class GameCell: NSView {
                 detail.textColor = .systemOrange
             } else {
                 detail.stringValue = Self.summary(of: game, wowAccount: state.wowAccount)
-                if game.install.isWrathClient {
-                    detailTooltip = game.isSupported ? "Runs with Mach9 and Metal." : "Requires Apple Silicon and macOS 26.4 or later."
+                if game.install.isLegacyClient {
+                    detailTooltip = game.isSupported ? "Windows version, runs with Metal." : "Requires a Mac with Apple silicon and macOS 26.4 or later."
                 } else {
                     detailTooltip = WindowsTitle.forInstall(game.install)?.backendDescription
                 }
@@ -419,13 +423,13 @@ final class GameCell: NSView {
             menu.addItem(automatic)
             return menu
         }
-        if game.install.isWrathClient && game.isInstalled {
+        if game.install.isLegacyClient && game.isInstalled {
             menu.addItem(ActionItem("Server Settings…", enabled: !state.isRunning && !model.isBusy(game)) { [weak self] in
                 guard let window = self?.window else { return }
-                Task { await model.editWrathServer(for: game, in: window) }
+                Task { await model.editServerSettings(for: game, in: window) }
             })
         }
-        if !game.install.isWrathClient, game.isSupported, !state.isRunning {
+        if !game.install.isLegacyClient, game.isSupported, !state.isRunning {
             if model.availableUpdate(for: game) != nil {
                 menu.addItem(ActionItem("Play Without Updating") { Task { await model.play(game) } })
             }
@@ -507,7 +511,7 @@ final class GameCell: NSView {
             }
         }
         // Unsupported games too: removing one is the one thing left to do with it.
-        if !game.install.isWrathClient, game.isInstalled, !state.isRunning {
+        if !game.install.isLegacyClient, game.isInstalled, !state.isRunning {
             if !menu.items.isEmpty { menu.addItem(.separator()) }
             let uninstall = ActionItem("Uninstall…", enabled: model.canUninstall(game)) { [weak self] in
                 guard let window = self?.window else { return }
@@ -555,8 +559,8 @@ final class GameCell: NSView {
     /// tooltip.
     private static func summary(of game: Game, wowAccount: String?) -> String {
         var parts: [String] = []
-        if game.install.isWrathClient {
-            parts.append("3.3.5a")
+        if let edition = game.install.legacyEdition {
+            parts.append(edition.patch)
         } else if let version = game.install.version {
             parts.append(version.split(separator: ".").prefix(3).joined(separator: "."))
         }
@@ -696,18 +700,19 @@ final class AvailableHeaderCell: NSView {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
 
-    private var showing: (count: Int, expanded: Bool)?
+    private var showing: (title: String, count: Int, expanded: Bool)?
 
-    func configure(count: Int, expanded: Bool) {
-        guard showing?.count != count || showing?.expanded != expanded else { return }
-        showing = (count, expanded)
+    /// A group's title, how many it holds, and whether it's open.
+    func configure(title text: String, count: Int, expanded: Bool) {
+        guard showing?.title != text || showing?.count != count || showing?.expanded != expanded else { return }
+        showing = (text, count, expanded)
         let font = NSFont.systemFont(ofSize: NSFont.preferredFont(forTextStyle: .subheadline).pointSize, weight: .semibold)
-        let title = NSMutableAttributedString(string: " Available Games", attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor])
+        let title = NSMutableAttributedString(string: " " + text, attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor])
         title.append(NSAttributedString(string: "  \(count)", attributes: [.font: font, .foregroundColor: NSColor.tertiaryLabelColor]))
         button.attributedTitle = title
         button.image = expanded ? Self.chevrons.down : Self.chevrons.right
         button.contentTintColor = .tertiaryLabelColor
-        button.setAccessibilityLabel("Available Games, \(count)")
+        button.setAccessibilityLabel("\(text), \(count)")
         button.setAccessibilityValue(expanded ? "expanded" : "collapsed")
     }
 

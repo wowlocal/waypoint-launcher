@@ -12,16 +12,16 @@ private struct LibraryScan: Sendable {
     var otherDriveGames: [String: Game?]
     var processes: [(pid: pid_t, path: String)]
 
-    var wrathProcesses: [String: [pid_t]] = [:]
+    var legacyProcesses: [String: [pid_t]] = [:]
 
     init(_ library: GameLibrary) {
         var otherDrives = GameLibrary.OtherDrives()
         games = library.games(otherDrives: &otherDrives)
         otherDriveGames = otherDrives.read
         processes = RunningProcesses.executables()
-        for game in games where game.install.isWrathClient && game.isInstalled {
+        for game in games where game.install.isLegacyClient && game.isInstalled {
             let path = game.install.installPath
-            wrathProcesses[path] = WrathRuntime.running(in: URL(fileURLWithPath: path), processes: processes)
+            legacyProcesses[path] = LegacyRuntime.running(in: URL(fileURLWithPath: path), processes: processes)
         }
     }
 }
@@ -109,8 +109,11 @@ final class AppModel {
     }
     private var heroesPlatform = UserDefaults.standard.string(forKey: "heroesPlatform").flatMap(InstallPlatform.init(rawValue:)) ?? .windows
     @ObservationIgnored private var windowsSessions: [String: WindowsGameSession] = [:]
-    @ObservationIgnored private var wrathProcesses: [String: [pid_t]] = [:]
-    private var editingWrathServer = false
+    @ObservationIgnored private var legacyProcesses: [String: [pid_t]] = [:]
+    /// Rows that failed only because another start held their release: they
+    /// clear when a Waypoint-started legacy client exits.
+    @ObservationIgnored private var legacyBusyRows: Set<String> = []
+    private var editingLegacyServer = false
     @ObservationIgnored private var windowsObservers: [Int32: any DispatchSourceProcess] = [:]
     /// Game uid -> phase, so each row shows its own progress.
     private(set) var phases: [String: Phase] = [:]
@@ -201,7 +204,7 @@ final class AppModel {
     /// File ▸ Locate Installed Games: lists games already on disk (on
     /// another drive, say) without moving or downloading anything, and
     /// remembers where they are. Asks in sheets on `window`.
-    func locateInstalledGames(in window: NSWindow, wrathOnly: Bool = false) async {
+    func locateInstalledGames(in window: NSWindow, legacyOnly: Bool = false) async {
         guard !isLocatingGames else { return }
         isLocatingGames = true
         defer { isLocatingGames = false }
@@ -211,22 +214,29 @@ final class AppModel {
         panel.allowsMultipleSelection = false
         panel.canCreateDirectories = false
         panel.prompt = "Locate"
-        panel.message = wrathOnly
-            ? "Choose the Wrath of the Lich King 3.3.5a folder containing Wow.exe and Data."
+        panel.message = legacyOnly
+            ? "Choose a World of Warcraft folder with Wow.exe and Data (\(LegacyClient.supportedPatches.replacingOccurrences(of: " and ", with: " or "))), or a folder of them. Nothing is moved or downloaded."
             : "Choose a game’s folder, or a folder of games. Nothing is moved or downloaded."
         guard await panel.beginSheetModal(for: window) == .OK, let selection = panel.url else { return }
-        await addLocatedGames(at: selection, in: window, wrathOnly: wrathOnly)
+        await addLocatedGames(at: selection, in: window, legacyOnly: legacyOnly)
     }
 
-    func addLocatedGames(at selection: URL, in window: NSWindow, wrathOnly: Bool) async {
+    func addLocatedGames(at selection: URL, in window: NSWindow, legacyOnly: Bool) async {
         var found: [LocatedGames.Location]
         do {
             found = try await Task.detached(priority: .userInitiated) {
-                if wrathOnly { return [try WrathClient.locate(at: selection)] }
-                return LocatedGames.locate(at: selection)
+                if legacyOnly { return try LegacyClient.locate(at: selection) }
+                let found = LocatedGames.locate(at: selection)
+                // An older WoW folder that isn't usable says why, rather than "no games".
+                if found.isEmpty {
+                    do { _ = try LegacyClient.locate(at: selection) }
+                    catch LegacyClient.LocationError.missingProgram {}
+                }
+                return found
             }.value
         } catch {
-            showAlert("Couldn’t locate Wrath 3.3.5a", errorMessage(error), in: window)
+            let title = (error as? LegacyClient.LocationError)?.title ?? "No supported World of Warcraft version found"
+            showAlert(title, errorMessage(error), in: window)
             return
         }
         guard !found.isEmpty else {
@@ -522,7 +532,7 @@ final class AppModel {
             locatedStore.update(with: located.locations)
         }
         if scans == scansShown {
-            if running == runningShown && revision == locationsRevision { wrathProcesses = scan.wrathProcesses }
+            if running == runningShown && revision == locationsRevision { legacyProcesses = scan.legacyProcesses }
             // What the main thread knows of other drives from now on. A scan
             // that isn't shown may predate an install or uninstall since;
             // one that skipped other drives asked for another meanwhile.
@@ -1515,7 +1525,7 @@ final class AppModel {
     func canUninstall(_ game: Game) -> Bool {
         let folder = Self.folderKey(game.install.installPath)
         let neighbours = discoveredGames.filter { Self.folderKey($0.install.installPath) == folder }
-        return !game.install.isWrathClient && game.isInstalled && !isBusy(game) && !isRunning(game) && !cleaningFolders.contains(folder) &&
+        return !game.install.isLegacyClient && game.isInstalled && !isBusy(game) && !isRunning(game) && !cleaningFolders.contains(folder) &&
             !neighbours.contains { isRunning($0) || isBusy(uid: $0.id) } &&
             !downloads.keys.contains { $0 != game.id && jobFolders[$0] == folder }
     }
@@ -1649,7 +1659,7 @@ final class AppModel {
 
     /// Also while another game is uninstalled from its folder.
     func isBusy(_ game: Game) -> Bool {
-        (game.install.isWrathClient && editingWrathServer) || isBusy(uid: game.id) || uninstallingFolders.contains(Self.folderKey(game.install.installPath))
+        (game.install.isLegacyClient && editingLegacyServer) || isBusy(uid: game.id) || uninstallingFolders.contains(Self.folderKey(game.install.installPath))
     }
 
     /// Only one sign-in at a time: the login window and the hidden web view
@@ -1658,7 +1668,7 @@ final class AppModel {
         isAddingAccount || isManagingSavedLogin || phases.contains { id, phase in
             switch phase {
             case .signingIn: true
-            case .preparingWindows: id != InstallPlatform.windows.installKey(uid: WrathClient.productCode)
+            case .preparingWindows: !LegacyClient.Edition.allCases.contains { id == InstallPlatform.windows.installKey(uid: $0.productCode) }
             default: false
             }
         }
@@ -1666,7 +1676,7 @@ final class AppModel {
 
     func canPlay(_ game: Game) -> Bool {
         !isPreparingToQuit && game.isSupported && !isRunning(game) && !isBusy(game) &&
-            (game.install.isWrathClient || !isSigningIn) &&
+            (game.install.isLegacyClient || !isSigningIn) &&
             // WoW editions share one launch preference slot. Other games
             // can start while a WoW client consumes its handoff.
             !(isNativeWoW(game) && (isFindingWoWAccounts || games.contains { isNativeWoW($0) && phases[$0.id] == .launching }))
@@ -1677,8 +1687,8 @@ final class AppModel {
     /// active one stays active.
     func play(_ game: Game, forceSignIn: Bool = false, as accountID: String? = nil) async {
         guard canPlay(game) else { return }
-        if game.install.isWrathClient {
-            await playWrath(game)
+        if let edition = game.install.legacyEdition {
+            await playLegacy(game, edition: edition)
             return
         }
         guard acceptGraphicsLicense(for: WindowsTitle.forInstall(game.install)) else { return }
@@ -1815,37 +1825,42 @@ final class AppModel {
         }
     }
 
-    private func playWrath(_ game: Game) async {
+    private func playLegacy(_ game: Game, edition: LegacyClient.Edition) async {
         let path = game.install.installPath
         phases[game.id] = .preparingWindows(nil)
+        legacyBusyRows.remove(game.id)
         do {
             let directory = URL(fileURLWithPath: path, isDirectory: true)
-            let pid = try await WrathRuntime.launch(in: directory) { [weak self] progress in
+            let pid = try await LegacyRuntime.launch(edition, in: directory) { [weak self] progress in
                 Task { @MainActor in
                     guard let self, case .preparingWindows = self.phases[game.id] else { return }
                     self.phases[game.id] = .preparingWindows(progress.completedFiles == progress.totalFiles ? nil : progress)
                 }
             }
-            wrathProcesses[path] = [pid]
+            legacyProcesses[path] = [pid]
             observeWindowsExit(pid: pid, game: game)
             UserDefaults.standard.set(game.id, forKey: Self.lastPlayedKey)
             phases[game.id] = .idle
             refreshRunning()
-            Log.notice(.launch, "spawned", nil, ["game": game.displayName, "pid": pid, "backend": "mtld3d"])
+            Log.notice(.launch, "spawned", nil, ["game": game.displayName, "pid": pid, "build": edition.build,
+                                                    "backend": edition.graphics.rawValue])
         } catch {
             phases[game.id] = .failed(errorMessage(error))
+            if case LegacyRuntime.Failure.busy = error { legacyBusyRows.insert(game.id) }
+            // Another release now in its folder gets its own row.
+            if case LegacyClient.LocationError.changed = error { reload() }
         }
     }
 
-    func editWrathServer(for game: Game, in window: NSWindow) async {
-        guard game.install.isWrathClient, game.isInstalled, !isBusy(game), !isRunning(game) else { return }
-        editingWrathServer = true
-        defer { editingWrathServer = false }
+    func editServerSettings(for game: Game, in window: NSWindow) async {
+        guard let edition = game.install.legacyEdition, game.isInstalled, !isBusy(game), !isRunning(game) else { return }
+        editingLegacyServer = true
+        defer { editingLegacyServer = false }
         let directory = URL(fileURLWithPath: game.install.installPath)
         do {
-            let settings = try await Task.detached { try WrathServerSettings.load(from: directory) }.value
+            let settings = try await Task.detached { try LegacyServerSettings.load(from: directory) }.value
             let alert = NSAlert()
-            alert.messageText = "Wrath Server Settings"
+            alert.messageText = "\(edition.shortName) Server Settings"
             alert.informativeText = "Enter the realm address provided by your server. Include the port if required."
             let address = NSTextField(string: settings.address)
             address.frame.size = NSSize(width: 320, height: 24)
@@ -1863,16 +1878,16 @@ final class AppModel {
                 }
                 do {
                     let saved = try await Task.detached {
-                        guard WrathRuntime.running(in: directory).isEmpty else { return false }
+                        guard LegacyRuntime.running(in: directory).isEmpty else { return false }
                         try settings.save(address: value)
                         return true
                     }.value
                     if !saved {
-                        showAlert("Couldn’t save realm address", "Quit Wrath before editing its realm address.", in: window)
+                        showAlert("Couldn’t save realm address", "Quit \(edition.shortName) before editing its realm address.", in: window)
                     }
                     return
-                } catch WrathServerSettings.SettingsError.invalidAddress {
-                    alert.informativeText = errorMessage(WrathServerSettings.SettingsError.invalidAddress)
+                } catch LegacyServerSettings.SettingsError.invalidAddress {
+                    alert.informativeText = errorMessage(LegacyServerSettings.SettingsError.invalidAddress)
                 } catch {
                     showAlert("Couldn’t save realm address", errorMessage(error), in: window)
                     return
@@ -2415,12 +2430,12 @@ final class AppModel {
             hearthstoneSignInFailure = nil
         }
         let windowsGames = discoveredGames.filter {
-            $0.install.platform == .windows && ($0.install.isWrathClient || WindowsTitle.forInstall($0.install)?.isEnabled == true)
+            $0.install.platform == .windows && ($0.install.isLegacyClient || WindowsTitle.forInstall($0.install)?.isEnabled == true)
         }
         var windowsProcesses: [String: [Int32]] = [:]
         for game in windowsGames {
-            if game.install.isWrathClient {
-                windowsProcesses[game.id] = wrathProcesses[game.install.installPath]?.filter { pid in
+            if game.install.isLegacyClient {
+                windowsProcesses[game.id] = legacyProcesses[game.install.installPath]?.filter { pid in
                     processes.contains { $0.pid == pid }
                 }
                 continue
@@ -2447,8 +2462,12 @@ final class AppModel {
             MainActor.assumeIsolated {
                 guard let self else { return }
                 self.windowsObservers.removeValue(forKey: pid)?.cancel()
-                if game.install.isWrathClient {
-                    self.wrathProcesses[game.install.installPath]?.removeAll { $0 == pid }
+                if game.install.isLegacyClient {
+                    self.legacyProcesses[game.install.installPath]?.removeAll { $0 == pid }
+                    for id in self.legacyBusyRows where { if case .failed = self.phases[id] { true } else { false } }() {
+                        self.phases[id] = .idle
+                    }
+                    self.legacyBusyRows.removeAll()
                 } else if let session = self.windowsSessions[game.id] {
                     Task {
                         let survivors = await session.gameExited()

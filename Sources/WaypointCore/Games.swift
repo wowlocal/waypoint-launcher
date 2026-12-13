@@ -44,7 +44,7 @@ public struct Game: Identifiable, Equatable, Sendable {
     /// Whether Waypoint knows how to log this game in without Battle.net.
     /// Intel-only games run through Rosetta when it's installed.
     public var isSupported: Bool {
-        if install.isWrathClient { return isInstalled && WrathRuntime.isHostSupported }
+        if install.isLegacyClient { return isInstalled && LegacyRuntime.isHostSupported }
         if install.platform == .windows { return isInstalled && WindowsTitle.forInstall(install)?.isAvailable == true }
         return InstallableProduct.forProduct(install.productCode)?.supportedPlatforms.contains(.macOS) == true &&
             appURL != nil && (runsNatively || Rosetta.isInstalled)
@@ -55,7 +55,7 @@ public struct Game: Identifiable, Equatable, Sendable {
     public var finderItem: URL {
         if let appURL { return appURL }
         let root = URL(fileURLWithPath: install.installPath, isDirectory: true)
-        if install.isWrathClient { return WrathClient.program(in: root) ?? root }
+        if install.isLegacyClient { return LegacyClient.program(in: root) ?? root }
         if let title = WindowsTitle.forInstall(install) {
             let program = root.appendingPathComponent(title.executablePath)
             if FileManager.default.fileExists(atPath: program.path) { return program }
@@ -66,9 +66,9 @@ public struct Game: Identifiable, Equatable, Sendable {
     /// A World of Warcraft version's add-ons folder, once there is one: the
     /// game makes it the first time it runs.
     public var addOnsFolder: URL? {
-        guard family == .worldOfWarcraft || install.isWrathClient else { return nil }
+        guard family == .worldOfWarcraft || install.isLegacyClient else { return nil }
         var root = URL(fileURLWithPath: install.installPath, isDirectory: true)
-        if !install.isWrathClient { root.appendPathComponent(GameCatalog.wowFolder(for: install.productCode)) }
+        if !install.isLegacyClient { root.appendPathComponent(GameCatalog.wowFolder(for: install.productCode)) }
         let folder = root.appendingPathComponent("Interface/AddOns", isDirectory: true)
         var isDirectory: ObjCBool = false
         return FileManager.default.fileExists(atPath: folder.path, isDirectory: &isDirectory) && isDirectory.boolValue ? folder : nil
@@ -119,8 +119,8 @@ public enum GameCatalog {
 
     public static func game(for install: ProductInstall, fileManager: FileManager = .default) -> Game {
         let name = displayName(for: install)
-        if install.isWrathClient {
-            let program = WrathClient.program(in: URL(fileURLWithPath: install.installPath), fileManager: fileManager)
+        if install.isLegacyClient {
+            let program = LegacyClient.program(in: URL(fileURLWithPath: install.installPath), fileManager: fileManager)
             return Game(install: install, family: .other, displayName: name, appURL: nil,
                         architectures: [.i386], hasWindowsProgram: program != nil)
         }
@@ -169,7 +169,7 @@ public enum GameCatalog {
     }
 
     public static func displayName(for install: ProductInstall) -> String {
-        if install.isWrathClient { return WrathClient.displayName }
+        if let edition = install.legacyEdition { return edition.displayName }
         if install.platform == .windows { return WindowsTitle.forInstall(install)?.displayName ?? install.productCode }
         if let product = InstallableProduct.forProduct(install.productCode), product.supportedPlatforms.contains(.macOS) {
             return product.displayName
@@ -328,7 +328,7 @@ public struct GameLibrary: @unchecked Sendable {
                 installs += found
             }
         }
-        return installs.filter { !$0.isWrathClient }
+        return installs.filter { !$0.isLegacyClient }
     }
 
     /// Reads each game's files once (`GameCatalog.game`); on another drive,
@@ -432,7 +432,7 @@ public struct GameLibrary: @unchecked Sendable {
         // (or on a remembered drive that isn't connected; on another drive,
         // as last read there).
         for install in stateStore.standaloneInstalls()
-        where !install.isWrathClient && (offlineLocation(install) != nil || read.hasFolder(install)) {
+        where !install.isLegacyClient && (offlineLocation(install) != nil || read.hasFolder(install)) {
             add(install)
         }
         // Located folders come last: a backup copy found there never
@@ -463,7 +463,7 @@ public struct GameLibrary: @unchecked Sendable {
         return order.compactMap { key in
             guard let install = byUID[key] else { return nil }
             let offlineID = offlineLocation(install)
-            let record = install.isWrathClient ? install : stateStore.apply(to: install)
+            let record = install.isLegacyClient ? install : stateStore.apply(to: install)
             return (record, locations[key] ?? offlineID ?? connectedLocation(install), offlineID != nil)
         }
     }
