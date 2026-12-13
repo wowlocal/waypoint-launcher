@@ -51,9 +51,11 @@ finish. Dragging games in the library changes this priority. Running the
 scheduler is cheap: it rescans the drives and asks for the current build only
 when the last known results say an update could start now. A game whose last
 version check failed waits for a successful one (its Update button stays).
-While any game in the library is running, automatic updates wait, so a
-download doesn't slow the game down: one under way pauses when a game starts
-and resumes when the last one quits (“Resumes when you stop playing”). A
+When the first game starts, Waypoint pauses game downloads, including manual
+installs and updates. Choose **Resume** to continue a paused download, even
+after restarting Waypoint. During play you can resume a download for a game
+in a separate folder. Background version checks and scheduled updates wait
+until the last game quits. A
 launch that stalled (“Needs attention”) doesn't count as playing. Shared
 WoW folders in use, disconnected drives, Battle.net and its Agent prevent
 automatic work too. An already-started final commit may finish after a pause

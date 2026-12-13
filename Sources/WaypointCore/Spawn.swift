@@ -6,9 +6,8 @@ import Foundation
 /// Battle.net launches games through LaunchServices, so each game is its own
 /// "responsible process" for privacy prompts (WoW voice chat asks for the
 /// microphone). A plain child process would make macOS attribute those prompts
-/// to us instead, so we disclaim responsibility the way terminals do. We also
-/// can't use NSWorkspace, because it can't set the working directory the
-/// games expect.
+/// to us instead, so we disclaim responsibility the way terminals do. Use this path when
+/// the executable needs a particular working directory.
 enum Spawn {
     struct Failure: Error, LocalizedError {
         var errno: Int32

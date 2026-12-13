@@ -424,7 +424,7 @@ final class LoginWindow: NSObject, NSWindowDelegate, WKScriptMessageHandler {
             window.delegate = self
             window.center()
             self.window = window
-            NSApp.activate()
+            NSApp.bringToFront()
             window.makeKeyAndOrderFront(nil)
             watchLoad()
         }

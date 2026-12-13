@@ -48,6 +48,8 @@ import Testing
         await starts.next()
         try await first!.pauseAll()
         #expect(await run.value == .paused)
+        // Starting a game during a scheduled pause must preserve the next window.
+        first!.pauseForGameplay()
         #expect(first!.jobs[request.key]?.isAutomaticUpdate == true)
         let saved = try store.read(store.file(for: request.key))
         #expect(saved.automaticUpdate == true)
@@ -56,11 +58,41 @@ import Testing
 
         let second = DownloadQueue(store: store) { _, _ in }
         let restored = try #require(second.jobs[request.key])
+        second.pauseForGameplay()
+        #expect(try store.read(store.file(for: request.key)).automaticUpdate == true)
         #expect(restored.isAutomaticUpdate)
         #expect(restored.state == .paused)
         #expect(restored.progress == saved.progress)
         #expect(await second.run(key: request.key) == .completed)
         #expect(try store.files().isEmpty)
+    }
+
+    @Test(arguments: [false, true])
+    func gameplayPausesManualAndScheduledWorkUntilExplicitResume(automatic: Bool) async throws {
+        let directory = try directory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = DownloadStore(directory: directory.appendingPathComponent("queue"))
+        let request = request(at: directory, kind: automatic ? .update : .install)
+        let (started, start) = AsyncStream<Void>.makeStream()
+        var starts = started.makeAsyncIterator()
+        var first: DownloadQueue? = DownloadQueue(store: store) { _, progress in
+            progress(UpdateProgress(completedBytes: 37, totalBytes: 100, completedFiles: 1, totalFiles: 2))
+            start.yield()
+            try await Task.sleep(for: .seconds(3600))
+        }
+        try first!.enqueue(request, automaticUpdate: automatic)
+        let run = Task { [queue = first!] in await queue.run(key: request.key) }
+        await starts.next()
+        first!.pauseForGameplay()
+        #expect(await run.value == .paused)
+        first = nil
+
+        let restored = DownloadQueue(store: store) { _, _ in }
+        let job = try #require(restored.jobs[request.key])
+        #expect(job.canResume && !job.isAutomaticUpdate)
+        #expect(job.isTakenOverFromSchedule == automatic)
+        #expect(job.progress?.completedBytes == 37)
+        #expect(await restored.run(key: request.key) == .completed)
     }
 
     @Test func userPauseTakesOwnershipWithoutLosingProgress() async throws {

@@ -47,7 +47,8 @@ case "plan":
         let plan = try GameLauncher.plan(for: game)
         print("executable: \(plan.executable.path)")
         print("arguments:  \(plan.arguments.joined(separator: " "))")
-        print("cwd:        \(plan.workingDirectory.path)")
+        if let app = plan.applicationToOpen { print("application: \(app.path)") }
+        else { print("cwd:        \(plan.workingDirectory.path)") }
         print("prefs:      net.battle \"Launch Options/\(plan.codename)/{WEB_TOKEN,REGION=\(plan.region.launchOptionValue)\(plan.locale.map { ",LOCALE=\($0)" } ?? "")}\"")
         print("login:      \(BattleNetLogin.url(codename: plan.codename, region: plan.region))")
     } catch {
@@ -83,7 +84,7 @@ case "logs":
     await logs(Array(args.dropFirst()))
 
 case "launch":
-    launch(Array(args.dropFirst()))
+    await launch(Array(args.dropFirst()))
 
 case "repair-install-metadata":
     do { print("Restored \(try BattleNetInstallMetadata.repair()) metadata records") }
@@ -92,6 +93,12 @@ case "repair-install-metadata":
 case "diagnose":
     diagnose()
 
+case "recover-wow-update":
+    guard args.count == 2 else { fail("usage: waypoint-cli recover-wow-update <WoW install root>") }
+    do {
+        try GameLauncher.recoverWoWUpdate(at: URL(fileURLWithPath: args[1], isDirectory: true))
+        print("Recovered the interrupted WoW update. Downloaded data is indexed and the installed builds are unchanged.")
+    } catch { fail(errorMessage(error)) }
 case "storage-check":
     // `storage-check <Data/data> [--repair]`: what the game checks before
     // reading a local storage (issue #19); `--repair` fixes what it can prove.
@@ -121,7 +128,7 @@ case "storage-check":
     } catch { fail("\(error)") }
 
 default:
-    fail("usage: waypoint-cli [list | catalog [--refresh] | plan <uid> | check-tokens [GAMEKEY…] | check-updates | update <uid> [--path root] [--state file] [--verify] [--language xxXX [--speech xxXX]] [--dry-run] | cleanup <uid> [--path root] [--state file] [--dry-run [--without product]] | fetch <uid> <regex> <dir> | install <uid> <dir> [options] | launch <uid> [--state file] [--dry-run] | logs [options] | repair-install-metadata | diagnose | storage-check <Data/data> [--repair]]")
+    fail("usage: waypoint-cli [list | catalog [--refresh] | plan <uid> | check-tokens [GAMEKEY…] | check-updates | update <uid> [--path root] [--state file] [--verify] [--language xxXX [--speech xxXX]] [--dry-run] | cleanup <uid> [--path root] [--state file] [--dry-run [--without product]] | fetch <uid> <regex> <dir> | install <uid> <dir> [options] | launch <uid> [--state file] [--dry-run] | logs [options] | repair-install-metadata | diagnose | recover-wow-update <WoW install root> | storage-check <Data/data> [--repair]]")
 }
 
 Diagnostics.shared.flush()

@@ -82,7 +82,7 @@ func parseDuration(_ text: String) -> TimeInterval? {
 /// `launch <uid> [--path root] [--state file] [--dry-run]`: starts a game with the saved
 /// sign-in token (from the app or Battle.net). The terminal can't show the
 /// web login, so sign in once in the app if there's no token yet.
-func launch(_ args: [String]) {
+func launch(_ args: [String]) async {
     let usage = "usage: waypoint-cli launch <uid> [--path install-root] [--state file] [--dry-run]"
     var positional: [String] = []
     var state: String?
@@ -116,16 +116,21 @@ func launch(_ args: [String]) {
     do {
         var plan = try GameLauncher.plan(for: game)
         print("\(game.displayName) \(game.install.version ?? "?"): \(plan.executable.path) \(plan.arguments.joined(separator: " "))")
-        print("cwd \(plan.workingDirectory.path), Launch Options/\(plan.codename), region \(plan.region.rawValue)")
+        let location = plan.applicationToOpen.map { "app \($0.path)" } ?? "cwd \(plan.workingDirectory.path)"
+        print("\(location), Launch Options/\(plan.codename), region \(plan.region.rawValue)")
         guard !args.contains("--dry-run") else { return }
         let options = LaunchOptions(gameKey: plan.codename)
         guard let stored = try options.storedToken(), let token = LoginToken(stored) else {
             fail("no saved sign-in for \(plan.codename); sign in once in Waypoint (or Battle.net)")
         }
+        if plan.codename == "WoW", let launcher = UserDefaults(suiteName: "dev.waypoint.launcher"),
+           WoWLoginState.load(from: launcher).recovery.nextPlay(cached: token, region: plan.region) != .useCached(token) {
+            fail("WoW needs a fresh sign-in. Open Waypoint and choose Sign In and Play.")
+        }
         // The license that went out with this token, if it's still right.
         plan.keepsStoredGameAccount = true
         Log.info(.auth, "token", nil, ["source": "stored", "codename": plan.codename, "via": "cli"])
-        let pid = try GameLauncher.launch(plan, token: token, gameName: game.displayName)
+        let pid = try await GameLauncher.launch(plan, token: token, gameName: game.displayName)
         print("started, pid \(pid)")
     } catch {
         fail("\(error)")

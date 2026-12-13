@@ -198,11 +198,15 @@ public struct GameUpdate: Sendable {
     /// records, and does nothing for games without local storage.
     @discardableResult
     public func repairIndexes(_ plan: GameUpdatePlan) throws -> CASC.IndexRepair {
+        try repairIndexes(plan, holdingWoWGate: false)
+    }
+
+    func repairIndexes(_ plan: GameUpdatePlan, holdingWoWGate: Bool) throws -> CASC.IndexRepair {
         guard plan.install.isSameInstallation(as: install) else { throw TACTError.malformed("Update plan belongs to another installation") }
         try install.platform.validate(install: install)
         guard case .casc(let p) = plan else { return CASC.IndexRepair() }
         return try CASCInstaller(product: p.product, install: p.install, config: p.config, versions: versions, store: store)
-            .repairIndexes(structure: p.verifiesStorage)
+            .repairIndexes(structure: p.verifiesStorage, holdingWoWGate: holdingWoWGate)
     }
 
     public func apply(_ plan: GameUpdatePlan, progress: @escaping @Sendable (UpdateProgress) -> Void = { _ in }) async throws {

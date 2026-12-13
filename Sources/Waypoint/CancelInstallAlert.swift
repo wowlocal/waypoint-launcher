@@ -52,7 +52,7 @@ final class CancelInstallAlert {
     static func summary(of plan: UninstallPlan) -> String {
         let folder = plan.root.lastPathComponent
         let keeping = "Keep what’s downloaded for next time"
-        if plan.unfinishedStorage != nil {
+        if plan.deletesSharedDownload {
             return "\(keeping), or delete it. Other games in “\(folder)” aren’t affected."
         }
         if plan.removesFolder { return "\(keeping), or move it to the Trash." }
@@ -64,7 +64,7 @@ final class CancelInstallAlert {
     /// Without the size while it's being worked out, or when there's none.
     static func removeTitle(for plan: UninstallPlan, bytes: UInt64? = nil) -> String {
         let size = bytes.flatMap { $0 > 0 ? ByteCountFormatter.string(fromByteCount: Int64($0), countStyle: .file) : nil }
-        if plan.unfinishedStorage != nil { return size.map { "Delete \($0)" } ?? "Delete" }
+        if plan.deletesSharedDownload { return size.map { "Delete \($0)" } ?? "Delete" }
         return size.map { "Move \($0) to Trash" } ?? "Move to Trash"
     }
 }

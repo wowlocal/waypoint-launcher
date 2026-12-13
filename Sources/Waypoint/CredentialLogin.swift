@@ -141,14 +141,13 @@ enum CredentialEditor {
         password.widthAnchor.constraint(equalTo: email.widthAnchor).isActive = true
         alert.accessoryView = grid
         alert.window.initialFirstResponder = email.stringValue.isEmpty ? email : password
-        NSApp.activate()
-        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        guard alert.runModalInFront() == .alertFirstButtonReturn else { return nil }
         let username = email.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !username.isEmpty, !password.stringValue.isEmpty else {
             let error = NSAlert()
             error.messageText = "Enter a login and password"
             error.informativeText = "No saved login was changed."
-            error.runModal()
+            error.runModalInFront()
             return nil
         }
         return SavedCredentials(username: username, password: password.stringValue)

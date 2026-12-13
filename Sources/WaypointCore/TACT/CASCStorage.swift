@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// Local CASC storage (`<root>/Data/data`): the archive store most Blizzard
@@ -31,7 +32,7 @@ public enum CASC {
         0x317FD40C, 0x04FAF80D, 0x3D6BE971, 0x52933CFD, 0x27F64B7D, 0xC6F5C11B, 0xD5757E3A, 0x6C388745,
     ]
 
-    public struct IndexEntry: Sendable, Equatable {
+    public struct IndexEntry: Sendable, Hashable {
         public var key: Data         // first 9 bytes of the encoded key
         public var archive: Int
         public var offset: UInt64
@@ -254,12 +255,12 @@ public final class CASCStorageWriter {
 
     /// Repair only the selected files. Replacements use the normal append
     /// journal; its keys supersede stale indexed locations when published.
-    init(directory: URL, allowExisting: Bool, verifying items: [StorageItem]?, owner: String? = nil) throws {
+    init(directory: URL, allowExisting: Bool, verifying items: [StorageItem]?, owner: String? = nil, journalItems: [StorageItem]? = nil, durableStart: Bool = false, holding existingLock: StorageLock? = nil) throws {
         self.directory = directory
         let fm = FileManager.default
         var startsJournal = false
         try fm.createDirectory(at: directory, withIntermediateDirectories: true)
-        lock = try StorageLock(directory)
+        lock = try existingLock ?? StorageLock(directory)
         let hasJournal = fm.fileExists(atPath: directory.appendingPathComponent(Self.journalName).path)
         // Verifying first repairs what the game checks before reading
         // anything (issue #19). A resumed run finishes its journal first:
@@ -288,6 +289,18 @@ public final class CASCStorageWriter {
         replacing = Set((items ?? []).map { $0.key.prefix9 })
         journalURL = directory.appendingPathComponent(Self.journalName)
         var saved = (try? Data(contentsOf: journalURL, options: .alwaysMapped)) ?? Data()
+        if durableStart, let journalItems, Self.marker(in: saved.dropFirst(16)) != nil {
+            let selected = Set(journalItems.map(\.key))
+            var archive: Int?, mapped = Data()
+            try Self.journalEntries(saved, skipping: 1) { key, entry in
+                guard !selected.contains(key) else { return }
+                if archive != entry.archive {
+                    mapped = try Data(contentsOf: Self.archiveURL(entry.archive, in: directory), options: .alwaysMapped)
+                    archive = entry.archive
+                }
+                try Self.verifyJournalPayload(key, entry: entry, archive: mapped, directory: directory)
+            }
+        }
         // No journal to carry on with: whatever owners file is left (the
         // journal went some other way) isn't the next one's.
         if saved.count < 16 { try? fm.removeItem(at: directory.appendingPathComponent(Self.ownersName)) }
@@ -375,8 +388,14 @@ public final class CASCStorageWriter {
         }
         journal = try FileHandle(forWritingTo: journalURL)
         try Self.recordOwner(owner, in: directory, startsJournal: startsJournal)
+        if durableStart {
+            try WoWStorageUpdate.synchronize(journalURL)
+            let owners = directory.appendingPathComponent(Self.ownersName)
+            if fm.fileExists(atPath: owners.path) { try WoWStorageUpdate.synchronize(owners) }
+            try WoWStorageUpdate.synchronize(directory, directory: true)
+        }
         try replay(saved.count > 16 ? saved.dropFirst(16) : Data(), skipping: isUpdate ? 1 : 0,
-                   verifying: items, preserving: publishedArchiveSizes)
+                   verifying: journalItems ?? items, preserving: publishedArchiveSizes)
     }
 
     public func contains(_ encodedKey: Data) -> Bool { Key9(encodedKey).map(contains) ?? false }
@@ -428,7 +447,7 @@ public final class CASCStorageWriter {
 
     /// Writes the index files and shmem. The storage is usable afterwards,
     /// and the writer is done: further calls throw.
-    public func finish() throws {
+    public func finish(durable: Bool = false) throws {
         guard !finished else { throw TACTError.unsupported("finishing a storage twice") }
         try sync()
         try archiveHandle?.close()
@@ -460,8 +479,8 @@ public final class CASCStorageWriter {
             var entries = isUpdate ? try CASC.loadBucket(directory, bucket: bucket, version: versions[bucket]) : []
             entries += segmentEntries[bucket]
             var additions: [CASC.IndexEntry] = []
-            Self.journalEntries(journalData, skipping: isUpdate ? 1 : 0) { key9, entry in
-                if key9.bucket == bucket { additions.append(entry) }
+            Self.journalEntries(journalData, skipping: isUpdate ? 1 : 0) { key, entry in
+                if key.prefix9.bucket == bucket { additions.append(entry) }
             }
             let replacementKeys = Set(additions.compactMap { Key9($0.key) })
             entries.removeAll { Key9($0.key).map(replacementKeys.contains) ?? false }
@@ -470,11 +489,20 @@ public final class CASCStorageWriter {
             entries.removeAll { !seen.insert(Location(key: $0.key, offset: $0.storageOffset)).inserted }
             let name = CASC.indexFileName(bucket: bucket, version: newVersions[bucket])
             try CASC.indexFile(bucket: bucket, entries: entries).write(to: directory.appendingPathComponent(name), options: .atomic)
+            if durable { try WoWStorageUpdate.synchronize(directory.appendingPathComponent(name)) }
             writtenNames.insert(name)
         }
         if let shmem = CASC.shmem(storagePath: directory.path, indexVersions: newVersions, archiveSizes: archiveSizes) {
-            try shmem.write(to: directory.appendingPathComponent("shmem"), options: .atomic)
+            let url = directory.appendingPathComponent("shmem")
+            try shmem.write(to: url, options: .atomic)
+            if durable { try WoWStorageUpdate.synchronize(url) }
+        } else if durable {
+            // The game rebuilds this cache when its path cannot fit. Never
+            // leave a stale copy referring to the index versions we retire.
+            let url = directory.appendingPathComponent("shmem")
+            if fm.fileExists(atPath: url.path) { try fm.removeItem(at: url) }
         }
+        if durable { try WoWStorageUpdate.synchronize(directory, directory: true) }
         for file in (try? fm.contentsOfDirectory(atPath: directory.path)) ?? [] where file.hasSuffix(".idx") && !writtenNames.contains(file) {
             try? fm.removeItem(at: directory.appendingPathComponent(file))
         }
@@ -555,6 +583,103 @@ public final class CASCStorageWriter {
         return marker(in: head.dropFirst(16))
     }
 
+    private static func checkPublishedTail(_ directory: URL, start: (archive: Int, offset: UInt64),
+                                           allowed: Set<CASC.IndexEntry> = []) throws {
+        let fm = FileManager.default
+        // Every index version on disk, not just the latest: the game may
+        // still be reading an older one if publishing was interrupted.
+        for name in try fm.contentsOfDirectory(atPath: directory.path) where name.count == 14 && name.hasSuffix(".idx") {
+            guard let bucket = Int(name.prefix(2), radix: 16), bucket < 16,
+                  let version = UInt32(name.dropFirst(2).prefix(8), radix: 16) else { continue }
+            let entries = try CASC.loadBucket(directory, bucket: bucket, version: version)
+            if entries.contains(where: { entry in
+                let inTail = entry.archive > start.archive || (entry.archive == start.archive && entry.offset + UInt64(entry.size) > start.offset)
+                return inTail && !allowed.contains(entry)
+            }) {
+                throw UpdateError.unfinishedStorage(directory.path)
+            }
+        }
+    }
+
+    /// Authenticate a journal record without a manifest, including the
+    /// location-bound CASC envelope. Used by offline repair and when a
+    /// later build no longer lists an object from a cancelled update.
+    private static func verifyJournalPayload(_ key: Key16, entry: CASC.IndexEntry, archive: Data, directory: URL) throws {
+        guard entry.size > CASC.headerSize, entry.offset >= UInt64(CASC.segmentHeadersSize),
+              entry.offset <= UInt64(archive.count), UInt64(entry.size) <= UInt64(archive.count) - entry.offset else {
+            throw UpdateError.storageDamaged(directory.path)
+        }
+        let start = Int(entry.offset), payload = start + CASC.headerSize
+        let blob = archive[payload..<(start + Int(entry.size))]
+        let header = archive[start..<payload]
+        guard [true, false].contains(where: {
+            header == CASC.entryHeader(encodedKey: key.data, blobSize: blob.count, archive: entry.archive,
+                                       offset: entry.offset, fullKey: $0)
+        }) else { throw UpdateError.storageDamaged(directory.path) }
+        if blob.starts(with: Data("BLTE".utf8)) { try BLTE.verify(blob, encodedKey: key.data) }
+        else if Data(Insecure.MD5.hash(data: blob)) != key.data { throw TACTError.checksumMismatch(key.hex) }
+    }
+
+    /// Older releases appended downloads directly to live archives. Recover a
+    /// cancelled update locally by publishing only its complete, authenticated
+    /// append. Keep the installed builds and the downloaded objects. Refuse an
+    /// ambiguous tail instead of guessing how much of it belongs to Waypoint.
+    static func finishInterruptedUpdate(in directory: URL, owner: String, staged: Bool, holding lock: StorageLock,
+                                        beforeChanging: () throws -> Void) throws {
+        guard let start = unfinishedUpdateStart(directory), unfinishedOwners(directory) == [owner],
+              let state = try CASC.scanStorage(directory), start.archive < state.archiveSizes.count,
+              start.offset >= CASC.segmentHeadersSize, start.offset <= state.archiveSizes[start.archive]
+        else { throw UpdateError.unfinishedStorage(directory.path) }
+        var allowed = Set<CASC.IndexEntry>()
+        let journal = try Data(contentsOf: directory.appendingPathComponent(journalName), options: .mappedIfSafe)
+        guard journal.count >= 16 + journalRecordSize, staged || (journal.count - 16) % journalRecordSize == 0 else {
+            throw UpdateError.unfinishedStorage(directory.path)
+        }
+        let baseKey = Data(journal.prefix(16))
+        var arc = start.archive, end = start.offset
+        var mapped = try Data(contentsOf: archiveURL(arc, in: directory), options: .alwaysMapped)
+        try journalEntries(journal, skipping: 1) { key, entry in
+            if entry.archive != arc {
+                guard entry.archive == arc + 1, end == mapped.count else { throw UpdateError.storageChanged }
+                arc = entry.archive
+                mapped = try Data(contentsOf: archiveURL(arc, in: directory), options: .alwaysMapped)
+                let headers = CASC.segmentHeaders(baseKey: baseKey, archive: arc)
+                guard mapped.prefix(CASC.segmentHeadersSize) == headers.data else { throw UpdateError.storageDamaged(directory.path) }
+                allowed.formUnion(headers.entries.map(\.entry))
+                end = UInt64(CASC.segmentHeadersSize)
+            }
+            guard entry.offset == end, entry.size > CASC.headerSize, end <= mapped.count,
+                  UInt64(entry.size) <= UInt64(mapped.count) - end else { throw UpdateError.storageChanged }
+            try verifyJournalPayload(key, entry: entry, archive: mapped, directory: directory)
+            end += UInt64(entry.size)
+            allowed.insert(entry)
+        }
+        // A staged writer can be interrupted between the blob and journal
+        // writes, including immediately after it rolls over. Only discard
+        // this unpublished tail after checking every index version below.
+        let last = state.archiveSizes.count - 1
+        let extraArchive = last == arc + 1
+        if staged {
+            guard last == arc || (extraArchive && end == mapped.count) else { throw UpdateError.unfinishedStorage(directory.path) }
+            if extraArchive {
+                let extra = try Data(contentsOf: archiveURL(last, in: directory), options: .alwaysMapped)
+                let headers = CASC.segmentHeaders(baseKey: baseKey, archive: last).data
+                guard extra.prefix(headers.count) == headers.prefix(extra.count) else { throw UpdateError.unfinishedStorage(directory.path) }
+            }
+        } else if last != arc || end != mapped.count { throw UpdateError.unfinishedStorage(directory.path) }
+        try checkPublishedTail(directory, start: start, allowed: allowed)
+        try beforeChanging()
+        if extraArchive { try FileManager.default.removeItem(at: archiveURL(last, in: directory)) }
+        if end < mapped.count {
+            let file = try FileHandle(forWritingTo: archiveURL(arc, in: directory))
+            defer { try? file.close() }
+            try file.truncate(atOffset: end)
+            try file.synchronize()
+        }
+        let writer = try CASCStorageWriter(directory: directory, allowExisting: true, verifying: nil, owner: owner, holding: lock)
+        try writer.finish(durable: true)
+    }
+
     /// The bytes an unfinished update has added to the storage so far: its
     /// share of the archive it began in, and every archive it started.
     public static func unfinishedUpdateBytes(_ directory: URL) -> UInt64 {
@@ -592,16 +717,7 @@ public final class CASCStorageWriter {
         guard fm.fileExists(atPath: archiveURL(start.archive, in: directory).path) else {
             throw TACTError.malformed("storage in \(directory.path): data.\(start.archive) is missing")
         }
-        // Every index version on disk, not just the latest: the game may
-        // still be reading an older one if publishing was interrupted.
-        for name in try fm.contentsOfDirectory(atPath: directory.path) where name.count == 14 && name.hasSuffix(".idx") {
-            guard let bucket = Int(name.prefix(2), radix: 16), bucket < 16,
-                  let version = UInt32(name.dropFirst(2).prefix(8), radix: 16) else { continue }
-            let entries = try CASC.loadBucket(directory, bucket: bucket, version: version)
-            if entries.contains(where: { $0.archive > start.archive || ($0.archive == start.archive && $0.offset + UInt64($0.size) > start.offset) }) {
-                throw UpdateError.unfinishedStorage(directory.path)
-            }
-        }
+        try checkPublishedTail(directory, start: start)
         // Opened first: if it can't be written, nothing has changed yet.
         let handle = try FileHandle(forWritingTo: archiveURL(start.archive, in: directory))
         defer { try? handle.close() }
@@ -628,20 +744,103 @@ public final class CASCStorageWriter {
 
     /// Calls `body` for every blob record of a journal (after the base key and
     /// `skipping` header records).
-    private static func journalEntries(_ journal: Data, skipping header: Int, _ body: (Key9, CASC.IndexEntry) -> Void) {
+    private static func journalEntries(_ journal: Data, skipping header: Int, _ body: (Key16, CASC.IndexEntry) throws -> Void) rethrows {
         let size = journalRecordSize
-        journal.withUnsafeBytes { raw in
+        try journal.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var p = 16 + header * size
             while p + size <= raw.count {
-                let key9 = Key9(base + p)
+                let key = Key16(base + p)
                 let arc = Int(UInt16(raw[p + 16]) | UInt16(raw[p + 17]) << 8)
                 let offset = (0..<8).reduce(UInt64(0)) { $0 | UInt64(raw[p + 18 + $1]) << (8 * UInt64($1)) }
                 let entrySize = (0..<4).reduce(UInt32(0)) { $0 | UInt32(raw[p + 26 + $1]) << (8 * UInt32($1)) }
-                body(key9, CASC.IndexEntry(key: key9.data, archive: arc, offset: offset, size: entrySize))
+                try body(key, CASC.IndexEntry(key: key.prefix9.data, archive: arc, offset: offset, size: entrySize))
                 p += size
             }
         }
+    }
+
+    /// Completed spool archives are unlinked only after their live copy and
+    /// its journal are durable. A retry trims those leading records once.
+    static func remainingSpoolJournal(_ saved: Data, in directory: URL) -> Data {
+        guard saved.count >= 16 + journalRecordSize else { return saved }
+        var first = 16, lastMissing = -1
+        while first + journalRecordSize <= saved.count {
+            let at = saved.startIndex + first + 16
+            let arc = Int(saved[at]) | Int(saved[at + 1]) << 8
+            if arc != lastMissing {
+                if FileManager.default.fileExists(atPath: archiveURL(arc, in: directory).path) { break }
+                lastMissing = arc
+            }
+            first += journalRecordSize
+        }
+        guard first > 16 else { return saved }
+        return Data(saved.prefix(16)) + saved.dropFirst(first)
+    }
+
+    func sealSpool() throws {
+        try sync()
+        try archiveHandle?.close()
+        archiveHandle = nil
+        try journal.close()
+    }
+
+    func stagedBytes(for items: [StorageItem], excluding live: Set<Key16>) throws -> UInt64 {
+        var needed = Set(items.map(\.key)).subtracting(live)
+        var size: UInt64 = 0
+        let records = try Data(contentsOf: journalURL, options: .mappedIfSafe)
+        Self.journalEntries(records, skipping: 0) { key, entry in
+            if needed.remove(key) != nil { size += UInt64(entry.size) }
+        }
+        guard needed.isEmpty else { throw UpdateError.storageChanged }
+        return size
+    }
+
+    /// The download spool uses the same durable append log as a fresh CASC install.
+    /// Copy only this plan's missing objects. Offsets and header checksums in the
+    /// destination must be generated for its actual archive numbers.
+    static func installStaged(_ items: [StorageItem], from directory: URL, into live: CASCStorageWriter,
+                              copied: (UInt64) -> Void) throws {
+        let journalURL = directory.appendingPathComponent(journalName)
+        var needed = Dictionary(uniqueKeysWithValues: items.filter { !live.contains($0.key) }.map { ($0.key, $0) })
+        let records = try Data(contentsOf: journalURL, options: .mappedIfSafe)
+        var mapped: Data?, current: Int?
+        var copiedBytes: UInt64 = 0, lastReported: UInt64 = 0
+        func retireArchive() throws {
+            guard let current else { return }
+            try live.sync()
+            if let handle = live.archiveHandle { _ = fcntl(handle.fileDescriptor, F_FULLFSYNC) }
+            _ = fcntl(live.journal.fileDescriptor, F_FULLFSYNC)
+            try WoWStorageUpdate.synchronize(live.directory, directory: true)
+            mapped = nil
+            try FileManager.default.removeItem(at: archiveURL(current, in: directory))
+        }
+        try Self.journalEntries(records, skipping: 0) { key, entry in
+            if current != entry.archive {
+                try retireArchive()
+                current = entry.archive
+                mapped = try Data(contentsOf: archiveURL(entry.archive, in: directory), options: .alwaysMapped)
+            }
+            guard let item = needed.removeValue(forKey: key) else { return }
+            guard let mapped, entry.size > CASC.headerSize,
+                  entry.offset + UInt64(entry.size) <= UInt64(mapped.count) else { throw UpdateError.storageChanged }
+            let start = Int(entry.offset)
+            let blob = mapped[(start + CASC.headerSize)..<(start + Int(entry.size))]
+            if item.isRaw {
+                guard item.size == 0 || item.size == blob.count else { throw UpdateError.storageChanged }
+            } else {
+                try BLTE.verify(blob, encodedKey: item.encodedKey)
+            }
+            try live.append(key: key, blob: blob, fullKey: item.fullKey)
+            copiedBytes += UInt64(entry.size)
+            if copiedBytes - lastReported >= 8 << 20 {
+                copied(copiedBytes)
+                lastReported = copiedBytes
+            }
+        }
+        guard needed.isEmpty else { throw UpdateError.storageChanged }
+        try retireArchive()
+        copied(copiedBytes)
     }
 
     /// Opens the next archive. Nothing changes unless it all succeeds.
@@ -689,6 +888,8 @@ public final class CASCStorageWriter {
                 let arc = Int(UInt16(raw[p + 16]) | UInt16(raw[p + 17]) << 8)
                 let offset = (0..<8).reduce(UInt64(0)) { $0 | UInt64(raw[p + 18 + $1]) << (8 * UInt64($1)) }
                 let entrySize = (0..<4).reduce(UInt32(0)) { $0 | UInt32(raw[p + 26 + $1]) << (8 * UInt32($1)) }
+                guard arc < CASC.maxArchives, entrySize >= CASC.headerSize,
+                      offset <= UInt64.max - UInt64(entrySize) else { break }
                 let end = offset + UInt64(entrySize)
                 if fileSizes[arc] == nil {
                     let path = archiveURL(arc, in: directory).path
@@ -708,10 +909,10 @@ public final class CASCStorageWriter {
     /// Calls `body` with each key an interrupted install or update already
     /// wrote that resuming keeps (what `replay` trusts); nothing without a
     /// journal. Only reads, so a plan can tell what's left to download.
-    static func forEachResumableKey(in directory: URL, verifying items: [StorageItem]? = nil, _ body: (Key16) -> Void) {
+    static func forEachResumableKey(in directory: URL, verifying items: [StorageItem]? = nil, spool: Bool = false, _ body: (Key16) -> Void) {
         guard let saved = try? Data(contentsOf: directory.appendingPathComponent(journalName), options: .alwaysMapped),
               saved.count >= 16 else { return }
-        let records = saved.dropFirst(16)
+        let records = (spool ? remainingSpoolJournal(saved, in: directory) : saved).dropFirst(16)
         let start = marker(in: records)
         let verifier = items.map { CASC.StoredBlobVerifier(directory: directory, items: $0) }
         _ = trustedRecords(records, skipping: start == nil ? 0 : 1, from: start?.archive ?? -1, in: directory, verifier: verifier) { key, _, _ in body(key) }
@@ -791,7 +992,7 @@ public final class CASCStorageWriter {
 final class StorageLock {
     private var fd: Int32
 
-    init(_ directory: URL) throws {
+    init(_ directory: URL, required: Bool = false) throws {
         // Not inherited: a process started meanwhile (a game) would keep holding it.
         fd = open(directory.path, O_RDONLY | O_CLOEXEC)
         guard fd >= 0 else { throw CocoaError(.fileReadUnknown, userInfo: [NSFilePathErrorKey: directory.path]) }
@@ -800,7 +1001,11 @@ final class StorageLock {
         let deadline = ContinuousClock.now + .seconds(1)
         while flock(fd, LOCK_EX | LOCK_NB) != 0 {
             // A filesystem without locks still gets written, as before.
-            guard errno == EWOULDBLOCK else { return }
+            guard errno == EWOULDBLOCK else {
+                if required { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                return
+            }
+            if required { throw UpdateError.storageBusy(directory.path) }
             guard ContinuousClock.now < deadline else {
                 // deinit runs even though init throws: closing again there
                 // would close whatever another thread opened under this number.

@@ -59,17 +59,14 @@ final class BackgroundServices: NSObject, UNUserNotificationCenterDelegate {
         announceAppUpdate = { [weak updater] in updater?.announceAvailableUpdate() }
         // Launch has its own check (AppModel); these keep a long-running
         // Waypoint current.
-        let check: @MainActor () -> Void = { [weak model] in
-            guard let model, !model.isPreparingToQuit else { return }
-            Task { await model.checkForUpdatesInBackground() }
+        model.gameplayChanged = { [weak self, weak updater] playing in
+            self?.scheduleChecks(playing: playing)
+            updater?.gameplayChanged(playing)
         }
-        timer = Timer.scheduledTimer(withTimeInterval: 30 * 60, repeats: true) { _ in
-            Task { @MainActor in check() }
-        }
-        timer?.tolerance = 120
+        scheduleChecks(playing: model.backgroundWorkSuspended)
         wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { _ in
-            Task { @MainActor in check() }
+            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main) { [weak model] _ in
+            Task { @MainActor in model?.requestBackgroundCheck() }
         }
         defaultsObserver = NotificationCenter.default.addObserver(
             forName: UserDefaults.didChangeNotification, object: nil, queue: .main) { [weak self] _ in
@@ -78,6 +75,16 @@ final class BackgroundServices: NSObject, UNUserNotificationCenterDelegate {
             }
         }
         syncDockPolicy()
+    }
+
+    private func scheduleChecks(playing: Bool) {
+        timer?.invalidate()
+        timer = nil
+        guard !playing else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: 30 * 60, repeats: true) { [weak model] _ in
+            Task { @MainActor in model?.requestBackgroundCheck() }
+        }
+        timer?.tolerance = 120
     }
 
     /// Reads login-item and notification approval. Settings calls this when

@@ -42,7 +42,7 @@ private let sampleToken = "US-0123456789abcdef0123456789abcdef-123456789"
 }
 
 /// Builds a fake game install with an app bundle that Bundle can resolve.
-private func makeFakeApp(at url: URL, executable: String, arch: String = "arm64") throws {
+func makeFakeApp(at url: URL, executable: String, arch: String = "arm64") throws {
     let fm = FileManager.default
     let macOS = url.appendingPathComponent("Contents/MacOS")
     try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
@@ -84,6 +84,7 @@ private func makeFakeApp(at url: URL, executable: String, arch: String = "arm64"
     let plan = try GameLauncher.plan(for: GameCatalog.game(for: install))
     #expect(plan.arguments == ["-launcherlogin", "-uid", "wow_classic_era"])
     #expect(plan.workingDirectory.lastPathComponent == "_classic_era_")
+    #expect(plan.applicationToOpen == nil)
     #expect(plan.codename == "WoW")
     #expect(plan.locale == "ruRU")
 }

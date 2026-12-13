@@ -5,7 +5,7 @@ import WaypointCore
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMenuDelegate, NSMenuItemValidation {
     let model = AppModel()
-    let appUpdater = AppUpdater()
+    lazy var appUpdater = AppUpdater(playing: model.backgroundWorkSuspended)
     let backgroundServices = BackgroundServices()
     private var libraryWindow: NSWindow?
     private var settingsWindow: NSWindow?
@@ -78,6 +78,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate, NSMe
             return false
         }
         return true
+    }
+
+    /// Right-clicking the Dock icon: the games, as the menu bar item lists
+    /// them, then updates, above the Dock's own items. The window is a click
+    /// on the icon, and Settings and Quit are in the menus.
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+        GameMenuItems.add(to: menu, model: model)
+        if !menu.items.isEmpty { menu.addItem(.separator()) }
+        // One update line, for where Waypoint's update stands. No version: the
+        // Dock menu names commands, not builds. While downloading, a dimmed
+        // line, since the Dock has no status line to show progress in.
+        let update: NSMenuItem
+        if appUpdater.readyVersion != nil {
+            update = NSMenuItem(title: "Restart to Update Waypoint", action: #selector(restartToUpdate(_:)), keyEquivalent: "")
+        } else if appUpdater.isDownloading {
+            update = NSMenuItem(title: "Downloading Update…", action: nil, keyEquivalent: "")
+            update.isEnabled = false
+        } else {
+            update = NSMenuItem(title: "Check for Updates", action: #selector(checkForUpdates(_:)), keyEquivalent: "")
+        }
+        update.target = self
+        menu.addItem(update)
+        return menu
     }
 
     // MARK: Library window
@@ -245,4 +270,15 @@ extension NSApplication {
     /// would open behind. The deprecated form is still honored; checked on
     /// macOS 27.
     func bringToFront() { activate(ignoringOtherApps: true) }
+}
+
+extension NSAlert {
+    /// An app-modal alert with Waypoint brought forward first. Commands from
+    /// the Dock menu and the menu bar item run while another app is active:
+    /// a plain `runModal()` would open the alert behind it.
+    @discardableResult
+    func runModalInFront() -> NSApplication.ModalResponse {
+        NSApp.bringToFront()
+        return runModal()
+    }
 }

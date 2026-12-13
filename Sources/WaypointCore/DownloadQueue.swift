@@ -4,6 +4,7 @@ import Observation
 @MainActor @Observable
 public final class DownloadQueue {
     public typealias Operation = @Sendable (DownloadRequest, @escaping DownloadJob.Progress) async throws -> Void
+    public let wowPlayGate = WoWPlayGate()
     public private(set) var jobs: [String: DownloadJob] = [:]
     public private(set) var restoreErrors: [String] = []
     @ObservationIgnored private let store: DownloadStore
@@ -110,6 +111,10 @@ public final class DownloadQueue {
         }
     }
 
+    public func pauseForGameplay() {
+        for job in jobs.values { job.pauseForGameplay() }
+    }
+
     public func pauseAll() async throws {
         let all = Array(jobs.values)
         all.forEach { $0.pause() }
@@ -121,8 +126,12 @@ public final class DownloadQueue {
 
     private func makeJob(_ record: UnfinishedDownload, lease: DownloadLease, restoring: Bool) -> DownloadJob {
         let operation = operation
-        return DownloadJob(checkpoint: DownloadCheckpoint(record: record, store: store, lease: lease), restoring: restoring) {
-            try await operation(record.request, $0)
+        let checkpoint = DownloadCheckpoint(record: record, store: store, lease: lease)
+        let gate = wowPlayGate
+        return DownloadJob(checkpoint: checkpoint, restoring: restoring) { [weak checkpoint] progress in
+            guard let checkpoint else { throw CancellationError() }
+            let request = await checkpoint.record.request
+            try await WoWStorageUpdate.$playGate.withValue(gate) { try await operation(request, progress) }
         }
     }
 }
