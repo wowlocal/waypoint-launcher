@@ -101,6 +101,7 @@ class SettingsPane: NSViewController {
 private final class GeneralSettings: SettingsPane {
     private let model: AppModel
     private let regionPopup = NSPopUpButton()
+    private let buildNumbersCheckbox = NSButton(checkboxWithTitle: "Show game build numbers", target: nil, action: nil)
     private let artworkCheckbox = NSButton(checkboxWithTitle: "Show game artwork", target: nil, action: nil)
     private let updater: AppUpdater
     private let tipsCheckbox = NSButton(checkboxWithTitle: "Get tip builds", target: nil, action: nil)
@@ -122,6 +123,10 @@ private final class GeneralSettings: SettingsPane {
         regionPopup.action = #selector(regionChanged)
         regionPopup.setAccessibilityLabel("Region")
         section("Region", [regionPopup, note("The Battle.net region games sign in to.")])
+
+        buildNumbersCheckbox.target = self
+        buildNumbersCheckbox.action = #selector(buildNumbersChanged)
+        section("Library", [buildNumbersCheckbox])
 
         artworkCheckbox.target = self
         artworkCheckbox.action = #selector(artworkChanged)
@@ -145,6 +150,7 @@ private final class GeneralSettings: SettingsPane {
         }
 
         observeChanges { [weak self] in self?.renderRegion() }
+        observeChanges { [weak self] in self?.renderBuildNumbers() }
         observeChanges { [weak self] in self?.renderArtwork() }
     }
 
@@ -158,6 +164,7 @@ private final class GeneralSettings: SettingsPane {
         model.regionOverride = index > 0 ? Region.allCases[index - 1] : nil
     }
 
+    private func renderBuildNumbers() { buildNumbersCheckbox.state = model.showsBuildNumbers ? .on : .off }
     private func renderArtwork() { artworkCheckbox.state = model.showsArtwork ? .on : .off }
 
     private func renderUpdates() {
@@ -171,6 +178,7 @@ private final class GeneralSettings: SettingsPane {
 
     @objc private func tipsChanged() { updater.setReceivesTips(tipsCheckbox.state == .on) }
     @objc private func restart() { updater.restartToUpdate() }
+    @objc private func buildNumbersChanged() { model.showsBuildNumbers = buildNumbersCheckbox.state == .on }
     @objc private func artworkChanged() { model.showsArtwork = artworkCheckbox.state == .on }
 }
 
