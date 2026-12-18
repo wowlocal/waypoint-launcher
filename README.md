@@ -196,8 +196,6 @@ Use **✕** on a paused or failed download to stop tracking it. An unfinished in
 
 **Settings** (⌘,) offers a combined download limit from **250 KB/s** to **100 MB/s**, or **Unlimited**. It also controls game artwork and the optional menu bar item. Turning artwork off removes its downloaded files; turning it on downloads them again (about 7 MB).
 
-To see the full version under each installed game, enable **Show game build numbers** in **Settings → General → Library**.
-
 **Automatic updates** are off until you choose **Update Automatically** in a game’s **…** menu. Waypoint then downloads that game’s updates one at a time, top of the library first; drag a game higher to update it sooner. Waypoint must be open and the Mac awake; it never wakes the Mac. With notifications on, their updates aren’t announced during the hours Waypoint downloads them itself.
 
 Starting a game pauses active game downloads. Choose **Resume** to continue them, even after you quit the game or restart Waypoint. During play you can resume a download that uses a different game folder or a Mac WoW content update. Scheduled updates and background version checks wait until the last game quits. To keep them to certain hours as well, turn on **Only update automatically during these hours** in **Settings → Downloads**; the same start and end time means all day. A download still running when the hours end pauses, and its row says when it continues. Click **Update Now** to finish a paused one straight away. Updates you start yourself run at any time.

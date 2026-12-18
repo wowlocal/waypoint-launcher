@@ -126,10 +126,11 @@ private final class GeneralSettings: SettingsPane {
 
         buildNumbersCheckbox.target = self
         buildNumbersCheckbox.action = #selector(buildNumbersChanged)
+        section("Library", [buildNumbersCheckbox])
+
         artworkCheckbox.target = self
         artworkCheckbox.action = #selector(artworkChanged)
-        section("Library", [buildNumbersCheckbox, artworkCheckbox,
-                            note("A picture behind each game, and icons for games that aren’t installed. Downloaded from Blizzard’s catalog (about 7 MB); turning this off deletes the downloaded files.")])
+        section("Artwork", [artworkCheckbox, note("A picture behind each game, and icons for games that aren’t installed. Downloaded from Blizzard’s catalog (about 7 MB); turning this off deletes the downloaded files.")])
 
         // Development builds don't update themselves: no choice to offer.
         if updater.canUpdate {
@@ -149,7 +150,8 @@ private final class GeneralSettings: SettingsPane {
         }
 
         observeChanges { [weak self] in self?.renderRegion() }
-        observeChanges { [weak self] in self?.renderLibrary() }
+        observeChanges { [weak self] in self?.renderBuildNumbers() }
+        observeChanges { [weak self] in self?.renderArtwork() }
     }
 
     private func renderRegion() {
@@ -162,10 +164,8 @@ private final class GeneralSettings: SettingsPane {
         model.regionOverride = index > 0 ? Region.allCases[index - 1] : nil
     }
 
-    private func renderLibrary() {
-        buildNumbersCheckbox.state = model.showsBuildNumbers ? .on : .off
-        artworkCheckbox.state = model.showsArtwork ? .on : .off
-    }
+    private func renderBuildNumbers() { buildNumbersCheckbox.state = model.showsBuildNumbers ? .on : .off }
+    private func renderArtwork() { artworkCheckbox.state = model.showsArtwork ? .on : .off }
 
     private func renderUpdates() {
         tipsCheckbox.state = updater.receivesTips ? .on : .off

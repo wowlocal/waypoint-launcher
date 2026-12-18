@@ -232,7 +232,7 @@ final class GameCell: NSView {
                 if state.automaticStatus != nil { detailTooltip = detail.stringValue }
                 detail.textColor = .systemOrange
             } else {
-                detail.stringValue = Self.summary(of: state)
+                detail.stringValue = Self.summary(of: game, wowAccount: state.wowAccount, showBuild: state.showsBuildNumbers)
                 if game.install.isLegacyClient {
                     detailTooltip = game.isSupported ? "Windows version, runs with Metal." : "Requires a Mac with Apple silicon and macOS 26.4 or later."
                 } else {
@@ -568,13 +568,19 @@ final class GameCell: NSView {
         return ("Waypoint is still working in “\(folder)”", "Try again when it’s done.")
     }
 
-    /// The name's tooltip always includes the full version when available.
-    private static func summary(of state: GameRowState) -> String {
-        let game = state.game
+    /// "36.6.3 · EU", plus the chosen WoW license, "Intel" for games that
+    /// need Rosetta, or "Windows" (and "Preview") for Windows games, whose
+    /// backend is in the line's tooltip. The full version is in the name's
+    /// tooltip.
+    private static func summary(of game: Game, wowAccount: String?, showBuild: Bool) -> String {
         var parts: [String] = []
-        if let version = game.libraryVersion(showBuild: state.showsBuildNumbers) { parts.append(version) }
+        if let edition = game.install.legacyEdition {
+            parts.append(showBuild ? "\(edition.patch) (\(edition.build))" : edition.patch)
+        } else if let version = game.install.version, !version.isEmpty {
+            parts.append(showBuild ? version : version.split(separator: ".").prefix(3).joined(separator: "."))
+        }
         if let region = game.install.region { parts.append(region.uppercased()) }
-        if let wowAccount = state.wowAccount { parts.append(wowAccount) }
+        if let wowAccount { parts.append(wowAccount) }
         if game.install.platform == .windows {
             parts.append("Windows")
             if WindowsTitle.forInstall(game.install)?.isQualified == false { parts.append("Preview") }

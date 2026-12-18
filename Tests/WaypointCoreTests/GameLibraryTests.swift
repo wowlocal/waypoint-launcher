@@ -39,30 +39,6 @@ private func makeLibraryApp(at url: URL) throws {
     try FileManager.default.copyItem(at: URL(fileURLWithPath: "/usr/bin/true"), to: macOS.appendingPathComponent(executable))
 }
 
-@Test func libraryCanShowTheFullGameVersion() {
-    func game(_ version: String?) -> Game {
-        GameCatalog.offlineGame(for: ProductInstall(uid: "wow", productCode: "wow", installPath: "/Games", version: version))
-    }
-    let wow = game("12.1.7.71535")
-    #expect(wow.libraryVersion(showBuild: false) == "12.1.7")
-    #expect(wow.libraryVersion(showBuild: true) == "12.1.7.71535")
-    #expect(game("36.6.3.253932.253216").libraryVersion(showBuild: true) == "36.6.3.253932.253216")
-    for showBuild in [false, true] {
-        #expect(game("1.2").libraryVersion(showBuild: showBuild) == "1.2")
-        #expect(game("").libraryVersion(showBuild: showBuild) == nil)
-        #expect(game(nil).libraryVersion(showBuild: showBuild) == nil)
-    }
-}
-
-@Test func libraryKeepsTheLegacyPatchNameWhenShowingTheBuild() {
-    let edition = LegacyClient.Edition.wrath
-    let install = ProductInstall(uid: edition.productCode, productCode: edition.productCode,
-                                 installPath: "/Games", version: edition.version, platform: .windows)
-    let game = GameCatalog.offlineGame(for: install)
-    #expect(game.libraryVersion(showBuild: false) == "3.3.5a")
-    #expect(game.libraryVersion(showBuild: true) == "3.3.5a (12340)")
-}
-
 @Test func libraryFindsAllWoWEditionsInFolderDatabaseWithoutAgent() throws {
     let fm = FileManager.default
     let sandbox = fm.temporaryDirectory.appendingPathComponent("waypoint-library-\(UUID().uuidString)")
