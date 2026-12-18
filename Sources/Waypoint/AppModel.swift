@@ -59,6 +59,10 @@ final class AppModel {
     private(set) var gamesNeedingStorageRecovery = Set<String>()
     private(set) var unreadGames: Set<String> = []
     private var catalogRevision = 0
+    var showsBuildNumbers = UserDefaults.standard.bool(forKey: "showsBuildNumbers") {
+        didSet { UserDefaults.standard.set(showsBuildNumbers, forKey: "showsBuildNumbers") }
+    }
+
     /// Whether rows show the games' pictures and icons from Blizzard's
     /// catalog (Settings). Off: none is shown or downloaded, and those
     /// downloaded are deleted.

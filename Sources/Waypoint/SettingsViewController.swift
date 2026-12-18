@@ -101,6 +101,7 @@ class SettingsPane: NSViewController {
 private final class GeneralSettings: SettingsPane {
     private let model: AppModel
     private let regionPopup = NSPopUpButton()
+    private let buildNumbersCheckbox = NSButton(checkboxWithTitle: "Show game build numbers", target: nil, action: nil)
     private let artworkCheckbox = NSButton(checkboxWithTitle: "Show game artwork", target: nil, action: nil)
     private let updater: AppUpdater
     private let tipsCheckbox = NSButton(checkboxWithTitle: "Get tip builds", target: nil, action: nil)
@@ -123,9 +124,12 @@ private final class GeneralSettings: SettingsPane {
         regionPopup.setAccessibilityLabel("Region")
         section("Region", [regionPopup, note("The Battle.net region games sign in to.")])
 
+        buildNumbersCheckbox.target = self
+        buildNumbersCheckbox.action = #selector(buildNumbersChanged)
         artworkCheckbox.target = self
         artworkCheckbox.action = #selector(artworkChanged)
-        section("Artwork", [artworkCheckbox, note("A picture behind each game, and icons for games that aren’t installed. Downloaded from Blizzard’s catalog (about 7 MB); turning this off deletes the downloaded files.")])
+        section("Library", [buildNumbersCheckbox, artworkCheckbox,
+                            note("A picture behind each game, and icons for games that aren’t installed. Downloaded from Blizzard’s catalog (about 7 MB); turning this off deletes the downloaded files.")])
 
         // Development builds don't update themselves: no choice to offer.
         if updater.canUpdate {
@@ -145,7 +149,7 @@ private final class GeneralSettings: SettingsPane {
         }
 
         observeChanges { [weak self] in self?.renderRegion() }
-        observeChanges { [weak self] in self?.renderArtwork() }
+        observeChanges { [weak self] in self?.renderLibrary() }
     }
 
     private func renderRegion() {
@@ -158,7 +162,10 @@ private final class GeneralSettings: SettingsPane {
         model.regionOverride = index > 0 ? Region.allCases[index - 1] : nil
     }
 
-    private func renderArtwork() { artworkCheckbox.state = model.showsArtwork ? .on : .off }
+    private func renderLibrary() {
+        buildNumbersCheckbox.state = model.showsBuildNumbers ? .on : .off
+        artworkCheckbox.state = model.showsArtwork ? .on : .off
+    }
 
     private func renderUpdates() {
         tipsCheckbox.state = updater.receivesTips ? .on : .off
@@ -171,6 +178,7 @@ private final class GeneralSettings: SettingsPane {
 
     @objc private func tipsChanged() { updater.setReceivesTips(tipsCheckbox.state == .on) }
     @objc private func restart() { updater.restartToUpdate() }
+    @objc private func buildNumbersChanged() { model.showsBuildNumbers = buildNumbersCheckbox.state == .on }
     @objc private func artworkChanged() { model.showsArtwork = artworkCheckbox.state == .on }
 }
 

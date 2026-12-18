@@ -31,6 +31,15 @@ public struct Game: Identifiable, Equatable, Sendable {
 
     public var runsNatively: Bool { architectures.contains(.arm64) }
 
+    /// Keep older WoW patch names such as 3.3.5a even when showing the build.
+    public func libraryVersion(showBuild: Bool) -> String? {
+        if let edition = install.legacyEdition {
+            return showBuild ? "\(edition.patch) (\(edition.build))" : edition.patch
+        }
+        guard let version = install.version, !version.isEmpty else { return nil }
+        return showBuild ? version : version.split(separator: ".").prefix(3).joined(separator: ".")
+    }
+
     /// Whether the library lists it: it's on disk, or on a remembered drive
     /// that isn't connected. Either way it isn't offered for download again.
     public var isListed: Bool { isInstalled || isOffline }
