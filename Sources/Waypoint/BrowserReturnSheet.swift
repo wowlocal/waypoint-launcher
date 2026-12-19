@@ -138,7 +138,7 @@ final class BrowserReturnSheet: NSObject, NSWindowDelegate, NSTextFieldDelegate 
     }
 
     @objc private func signIn() {
-        guard task == nil else { return }
+        guard task == nil, let url, let region = BrowserLoginReturn.region(for: url) else { return }
         let text = field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard let token = BrowserLoginReturn.parse(text, expectedOwner: expectedOwner) else {
             showError(BrowserLoginReturn.parse(text) == nil
@@ -165,9 +165,9 @@ final class BrowserReturnSheet: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             }
             do {
                 // Works without WoW installed: the build is the live one.
-                let build = try await WoWAccountDiscovery.liveBuild(region: .us)
+                let build = try await WoWAccountDiscovery.liveBuild(region: region)
                 guard !Task.isCancelled, self.continuation != nil else { return }
-                let profile = try await WoWAccountDiscovery().profile(token: token, build: build, region: .us)
+                let profile = try await WoWAccountDiscovery().profile(token: token, build: build, region: region)
                 guard !Task.isCancelled, self.continuation != nil else { return }
                 guard profile.accountID == token.accountID else { throw WoWAccountDiscovery.Failure.identityMismatch }
                 self.verifiedProfile = profile

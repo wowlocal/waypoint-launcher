@@ -3,6 +3,14 @@ import Foundation
 /// A user-pasted game login return. Parsing is not authentication: callers must
 /// verify the ticket with Blizzard before saving or launching with it.
 public enum BrowserLoginReturn {
+    /// The ticket prefix identifies its issuer, not the selected play region.
+    public static func region(for loginURL: URL) -> Region? {
+        Region.allCases.first {
+            WoWAccountDiscovery.endpoint(for: $0, profileOnly: true) != nil
+                && loginURL == BattleNetLogin.url(codename: "WoW", region: $0)
+        }
+    }
+
     public static func parse(_ text: String, expectedOwner: String? = nil) -> LoginToken? {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.utf8.count <= 8192, let url = URL(string: text),
