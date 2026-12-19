@@ -3,13 +3,17 @@ import Testing
 @testable import WaypointCore
 
 private let browserTicket="US-0123456789abcdef0123456789abcdef-123"
-@Test func browserReturnAcceptsOnlyExactLocalGameReturn() {
+@Test func browserReturnAcceptsOnlyExactLocalGameReturn() throws {
     #expect(BrowserLoginReturn.parse("http://localhost:0/?ST=\(browserTicket)&flowTrackingId=")?.value == browserTicket)
     for url in ["https://localhost:0/?ST=\(browserTicket)", "http://example.invalid:0/?ST=\(browserTicket)",
                 "http://localhost:43871/?ST=\(browserTicket)", "http://localhost:0/other?ST=\(browserTicket)",
+                "http://localhost:0//?ST=\(browserTicket)", "http://localhost:0/%2F?ST=\(browserTicket)",
                 "http://user@localhost:0/?ST=\(browserTicket)", "http://localhost:0/?ST=\(browserTicket)#fragment",
-                "http://localhost:0/?ST=\(browserTicket)&ST=\(browserTicket)", "http://localhost:0/?ST=invalid"] {
+                "http://localhost:0/?ST=\(browserTicket)&ST=\(browserTicket)", "http://localhost:0/?ST=invalid",
+                "http://localhost/?ST=\(browserTicket)", "http://localhost:0/?ST=\(browserTicket)&extra=" + String(repeating: "a", count: 8192)] {
         #expect(BrowserLoginReturn.parse(url) == nil)
+        let callback = try #require(URL(string: url))
+        #expect(BattleNetLogin.token(fromCallback: callback) == nil)
     }
     #expect(BrowserLoginReturn.parse(String(repeating:"a",count:8193)) == nil)
 }
