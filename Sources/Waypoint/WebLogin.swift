@@ -14,7 +14,12 @@ final class TokenCatcher: NSObject, WKNavigationDelegate {
     private var done = false
 
     private func check(_ url: URL?) -> Bool {
-        guard !done, let url, let token = BattleNetLogin.token(fromCallback: url) else { return false }
+        guard !done, let url, url.host?.lowercased() == "localhost" else { return false }
+        // Cancel malformed returns too, so WebKit never sends a ticket to a local service.
+        guard let token = BattleNetLogin.token(fromCallback: url) else {
+            onFailure?()
+            return true
+        }
         done = true
         onToken?(token)
         return true
