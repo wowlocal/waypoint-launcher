@@ -39,7 +39,7 @@ final class BrowserReturnSheet: NSObject, NSWindowDelegate, NSTextFieldDelegate 
         verifiedProfile = nil
         return await withCheckedContinuation { continuation in
             self.continuation = continuation
-            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 300),
+            let panel = NSPanel(contentRect: NSRect(x: 0, y: 0, width: 460, height: 276),
                                 styleMask: [.titled], backing: .buffered, defer: false)
             panel.isReleasedWhenClosed = false
             panel.delegate = self
@@ -48,12 +48,15 @@ final class BrowserReturnSheet: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             let title = NSTextField.label(.title2)
             title.font = .boldSystemFont(ofSize: title.font?.pointSize ?? 17)
             title.stringValue = "Sign In with Browser"
-            let instructions = NSTextField(wrappingLabelWithString: "Sign in on Blizzard’s page in your browser. It ends on a page that can’t be reached: copy that page’s address and paste it here. The address signs in as you, so keep it private.")
+            let instructions = NSTextField(wrappingLabelWithString: "Sign in to Battle.net in your browser. When the next page can’t load, copy its address and paste it here.")
             instructions.textColor = .secondaryLabelColor
             openButton = NSButton(title: "Open Browser", target: self, action: #selector(openBrowser))
             field.placeholderString = "http://localhost:0/?ST=…"
             field.setAccessibilityLabel("Address from the browser")
             field.delegate = self
+            let privacy = NSTextField(wrappingLabelWithString: "Keep this URL private. Anyone with it can sign in as you.")
+            privacy.font = .preferredFont(forTextStyle: .subheadline)
+            privacy.textColor = .secondaryLabelColor
             signInButton = NSButton(title: "Sign In", target: self, action: #selector(signIn))
             signInButton.keyEquivalent = "\r"
             signInButton.isEnabled = false
@@ -67,10 +70,12 @@ final class BrowserReturnSheet: NSObject, NSWindowDelegate, NSTextFieldDelegate 
             progress.spacing = 8
             let buttons = NSStackView(views: [NSView(), cancel, signInButton])
             buttons.spacing = 12
-            let stack = NSStackView(views: [title, instructions, openButton, field, progress, buttons])
+            let stack = NSStackView(views: [title, instructions, openButton, field, privacy, progress, buttons])
             stack.orientation = .vertical
             stack.alignment = .leading
             stack.spacing = 12
+            stack.setCustomSpacing(4, after: field)
+            stack.setCustomSpacing(4, after: privacy)
             stack.setCustomSpacing(20, after: progress)
             stack.translatesAutoresizingMaskIntoConstraints = false
             let content = panel.contentView!
@@ -82,6 +87,7 @@ final class BrowserReturnSheet: NSObject, NSWindowDelegate, NSTextFieldDelegate 
                 stack.bottomAnchor.constraint(equalTo: content.bottomAnchor, constant: -20),
                 instructions.widthAnchor.constraint(equalTo: stack.widthAnchor),
                 field.widthAnchor.constraint(equalTo: stack.widthAnchor),
+                privacy.widthAnchor.constraint(equalTo: stack.widthAnchor),
                 progress.widthAnchor.constraint(equalTo: stack.widthAnchor),
                 buttons.widthAnchor.constraint(equalTo: stack.widthAnchor),
             ])
