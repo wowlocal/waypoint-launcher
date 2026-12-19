@@ -782,3 +782,25 @@ private let issued = "US-fedcba9876543210fedcba9876543210-123"
     #expect(await offline.sharedTicket() == nil)
     #expect(offline.connections == 0)
 }
+
+@Test @MainActor func europeanBrowserLoginVerifiesOnlyTheProfile() async throws {
+    // A US-issued ticket can belong to a European player.
+    let server = ScriptedServer(signedIn())
+    let service = WoWAccountDiscovery(transport: { endpoint in
+        #expect(endpoint.host == "eu.actual.battle.net")
+        #expect(endpoint.port == 1119)
+        return server
+    })
+    let profile = try await service.profile(token: ticket, build: 70938, region: .eu)
+    #expect(profile.accountID == ticket.accountID)
+    #expect(server.sent.count == 2)
+    #expect(server.cancelled)
+
+    let other = ScriptedServer(signedIn(owner: 999))
+    await #expect(throws: WoWAccountDiscovery.Failure.identityMismatch) {
+        try await discovery(other).profile(token: ticket, build: 70938, region: .eu)
+    }
+    await #expect(throws: WoWAccountDiscovery.Failure.unsupported) {
+        try await service.ticket(for: .hearthstone, token: ticket, build: 70938, region: .eu)
+    }
+}
