@@ -188,7 +188,6 @@ public enum BattleNetLogin {
 
     /// The login page finishes by redirecting to `http://localhost:0/?ST=<token>&…`.
     public static func token(fromCallback url: URL) -> LoginToken? {
-        guard url.host == "localhost" else { return nil }
-        return LoginToken(callbackURL: url)
+        BrowserLoginReturn.parse(url.absoluteString)
     }
 }
