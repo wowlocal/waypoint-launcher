@@ -113,7 +113,7 @@ window opens, without a message.
 
 ## Sign In with Browser
 
-In the Americas, WoW's sign-in window offers **Sign In with Browser…** for a
+In the Americas and Europe, WoW's sign-in window offers **Sign In with Browser…** for a
 password manager or a passkey, which Waypoint's window can't use. Blizzard's
 page ends on an address no browser can open (`http://localhost:0/?ST=…`); the
 user copies it and pastes it into Waypoint, which never reads the browser or

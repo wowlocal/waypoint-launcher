@@ -24,3 +24,13 @@ private let browserTicket="US-0123456789abcdef0123456789abcdef-123"
     #expect(BrowserLoginReturn.parse(url.replacingOccurrences(of:"-123",with:"-0")) == nil)
     #expect(BrowserLoginReturn.parse(url.replacingOccurrences(of:"-123",with:"-18446744073709551616")) == nil)
 }
+
+@Test func browserLoginUsesOnlySupportedWoWLoginURLs() {
+    for region in Region.allCases {
+        let wow = BattleNetLogin.url(codename: "WoW", region: region)
+        let other = BattleNetLogin.url(codename: "WTCG", region: region)
+        let expected: Region? = region == .us || region == .eu ? region : nil
+        #expect(BrowserLoginReturn.region(for: wow) == expected)
+        #expect(BrowserLoginReturn.region(for: other) == nil)
+    }
+}
